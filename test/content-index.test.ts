@@ -409,3 +409,24 @@ it.each(['move','type','user input','switch focus'])('rejects selection after a 
   expect(u.value).toBe(change==='user input'?'typed':'');
   Suggest.current()?.hide();
 });
+
+it('pairs a selected password with the only same-form generic account field', async () => {
+  await seed({...EMPTY,profiles:[loginProfile({url:ORIGIN,username:'selected-user',password:'synthetic-pass'})]});
+  const {u,p}=loginForm();
+  u.name='identifier';
+  u.value='different-user';
+  focus(p);
+  await clickItem(suggestItems()[0]!);
+  expect(u.value).toBe('selected-user');
+  expect(p.value).toBe('synthetic-pass');
+});
+
+it('refuses a password fill when the associated account is ambiguous', async () => {
+  await seed({...EMPTY,profiles:[loginProfile({url:ORIGIN})]});
+  const {form,u,p}=loginForm();
+  u.name='identifier';
+  form.append(document.createElement('input'));
+  focus(p);
+  await clickItem(suggestItems()[0]!);
+  expect(p.value).toBe('');
+});

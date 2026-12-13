@@ -193,9 +193,21 @@ document.addEventListener('focusin', (ev) => {
             const focusedIsPassword = token === 'current-password' || token === 'new-password'
               || (el instanceof HTMLInputElement && el.type === 'password');
             if (focusedIsPassword) {
-              const u = el instanceof HTMLInputElement ? findUsername(pickScope, el) : null;
-              if (u && authenticationFields(el).includes(u)) fillValue(u, selected.username);
-              if (!el.value && el instanceof HTMLInputElement && isPasswordField(el) &&
+              const accountFields = scopedFields(el).filter((field): field is HTMLInputElement =>
+                field instanceof HTMLInputElement && field !== el && !isPasswordField(field) && isWritable(field));
+              const authFields = authenticationFields(el);
+              const username = findUsername(pickScope, el);
+              const recognized = authFields.filter(field => field !== el && !isPasswordField(field));
+              const account = username && recognized.includes(username) ? username :
+                recognized.length === 1 ? recognized[0] :
+                pickScope instanceof HTMLFormElement && accountFields.length === 1 &&
+                !accountFields[0]!.hasAttribute('autocomplete') ? accountFields[0] : null;
+              if (account) {
+                if (!fillValue(account, selected.username)) return;
+              } else if (accountFields.length || recognized.length) return;
+              if ((!account || (account.isConnected && account.value === selected.username &&
+                  (scopedFields(el).includes(account) || authenticationFields(el).includes(account)))) &&
+                  !el.value && el instanceof HTMLInputElement && isPasswordField(el) &&
                   detectField(el) === token && authenticationScope(el) === pickScope &&
                   !isAuthenticationSignupLike(el) && authenticationFields(el).includes(el))
                 fillValue(el, selected.password);
@@ -206,7 +218,7 @@ document.addEventListener('focusin', (ev) => {
               // filled nothing at all.)
               const pw = authenticationFields(el).find(x => isPasswordField(x) && isWritable(x));
               const passwordType = pw?.type;
-              fillValue(el, selected.username);
+              if (!fillValue(el, selected.username)) return;
               // never clobber a password the user already typed
               if (pw && !pw.value && pw.type === passwordType && isPasswordField(pw) &&
                   authenticationScope(el) === pickScope && !isAuthenticationSignupLike(el) &&
