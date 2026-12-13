@@ -193,6 +193,7 @@ document.addEventListener('focusin', (ev) => {
             const focusedIsPassword = token === 'current-password' || token === 'new-password'
               || (el instanceof HTMLInputElement && el.type === 'password');
             if (focusedIsPassword) {
+              if (!(el instanceof HTMLInputElement)) return;
               const accountFields = scopedFields(el).filter((field): field is HTMLInputElement =>
                 field instanceof HTMLInputElement && field !== el && !isPasswordField(field) && isWritable(field));
               const authFields = authenticationFields(el);
