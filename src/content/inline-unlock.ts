@@ -14,7 +14,7 @@ export function attachInlineUnlock(onUnlocked:()=>Promise<void>):()=>void {
   busy=true;const expected=revision;
   try{
    const result=await send({type:'qf.unlock_prompt'}) as {locked:boolean;url?:string;nonce?:string;expiresAt?:number};
-   if(expected!==revision||result.locked!==true||!result.url||!result.nonce||
+   if(expected!==revision||document.hidden||result.locked!==true||!result.url||!result.nonce||
       typeof result.expiresAt!=='number'||!Number.isFinite(result.expiresAt)||result.expiresAt<=Date.now())return;
    const url=new URL(result.url);if(url.protocol!=='chrome-extension:'||url.hostname!==chrome.runtime.id||url.pathname!=='/unlock.html')return;
    host?.remove();nonce=result.nonce;expiresAt=result.expiresAt;dismissed=false;host=document.createElement('div');host.style.cssText='position:fixed;top:12px;right:12px;z-index:2147483647;width:min(360px,calc(100vw - 24px));height:300px;';

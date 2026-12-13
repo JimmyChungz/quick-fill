@@ -6,22 +6,71 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
           cache: npm
+      - id: version
+        run: node -p '"value=" + require("./package.json").version' >> "$GITHUB_OUTPUT"
       - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run test:coverage
-      - run: node --test test/package.test.mjs test/build-deploy.test.mjs test/public-source.test.mjs
+      - run: npm run verify
       - run: npm run source:scan -- --public-history
       - run: npm audit --audit-level=moderate
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
       - run: npm run package
+      - name: Prepare verified distribution files
+        if: steps.version.outputs.value == '0.6.4' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'JimmyChungz/quick-fill'
+        run: |
+          npm run source:package -- --public-history
+          cd releases
+          sha256sum quick-fill-v0.6.4.zip quick-fill-source-v0.6.4.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.version.outputs.value == '0.6.4' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'JimmyChungz/quick-fill'
+        with:
+          name: quick-fill-0.6.4
+          if-no-files-found: error
+          path: |
+            releases/quick-fill-v0.6.4.zip
+            releases/quick-fill-source-v0.6.4.zip
+            releases/SHA256SUMS.txt
+  release:
+    if: needs.verify.outputs.version == '0.6.4' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'JimmyChungz/quick-fill'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: quick-fill-release-v0.6.4
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: quick-fill-0.6.4
+      - name: Publish the verified revision and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          tag=v0.6.4
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish > release-state.json 2>/dev/null; then
+            test "$(jq -r .isDraft release-state.json)" = true || exit 0
+            test "$(jq -r .targetCommitish release-state.json)" = "$GITHUB_SHA"
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Quick Fill v0.6.4" --notes-file - <<'NOTES'
+          - 改进登录保存提示。关闭只针对当次提交，再次主动提交时可以重新询问。
+          - 恢复前验证现有密码库。无法验证时，可先下载并核对加密保护文件。
+          - 修复跨页编辑与删除冲突，减少填写时等待后台写入的时间。
+          - 更新已有安装时，将安装包解压至原加载目录，随后在 Chrome 扩展管理页点击重新加载。
+          NOTES
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber quick-fill-v0.6.4.zip quick-fill-source-v0.6.4.zip SHA256SUMS.txt
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

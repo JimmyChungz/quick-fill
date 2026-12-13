@@ -13,7 +13,12 @@ export const MAX_IMPORT = 5000;
 const MAX_VALUE = 65536;
 const bounded = (v: unknown, max = MAX_VALUE): v is string =>
   typeof v === 'string' && v.length <= max;
-export const validOrigin = (v: unknown): v is string => {
+export const validOrigin = (v: unknown): v is string =>
+  bounded(v, 4096) && /^https?:\/\//i.test(v.trim()) && !!normalizeOrigin(v);
+
+// Older stores accepted any parseable web URL, including userinfo. Keep
+// those records readable, but never forward userinfo to the renderer.
+function legacyOrigin(v: unknown): v is string {
   if (!bounded(v, 4096)) return false;
   try {
     const url = new URL(v);
@@ -21,7 +26,7 @@ export const validOrigin = (v: unknown): v is string => {
   } catch {
     return false;
   }
-};
+}
 
 /**
  * A fresh empty store.
@@ -65,9 +70,15 @@ export function isProfile(x: unknown): x is Profile {
   return isProfileShape(x, false);
 }
 
-function isProfileShape(x: unknown, allowLegacyCredentials: boolean): x is Profile {
-  if (!x || typeof x !== 'object') return false;
+const commonKeys = ['id', 'kind', 'updatedAt', 'lastUsedAt'];
+const loginKeys = new Set([...commonKeys, 'url', 'username', 'password']);
+const identityKeys = new Set([...commonKeys, 'label', 'fields']);
+
+function isProfileShape(x: unknown, legacy: boolean): x is Profile {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
   const p = x as Record<string, unknown>;
+  const keys = p.kind === 'login' ? loginKeys : identityKeys;
+  if (!legacy && Object.keys(p).some(key => !keys.has(key))) return false;
   if (!bounded(p.id, 256) || p.id === '') return false;
   if (
     typeof p.updatedAt !== 'number' ||
@@ -82,13 +93,22 @@ function isProfileShape(x: unknown, allowLegacyCredentials: boolean): x is Profi
   )) return false;
   if (p.kind === 'login') {
     return (
-      validOrigin(p.url) && bounded(p.username, 2048) && bounded(p.password)
+      (legacy ? legacyOrigin(p.url) : validOrigin(p.url)) && bounded(p.username, 2048) && bounded(p.password)
     );
   }
   if (p.kind === 'identity') {
-    return bounded(p.label, 512) && isIdentityFields(p.fields, allowLegacyCredentials);
+    return bounded(p.label, 512) && isIdentityFields(p.fields, legacy);
   }
   return false;
+}
+
+// Row-level errors are counted separately during preview and merge.
+export function isImportPayload(x: unknown): x is { version: 1; profiles: unknown[]; exportedAt?: number } {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  const p = x as Record<string, unknown>;
+  return p.version === 1 && Array.isArray(p.profiles) &&
+    (p.exportedAt === undefined || (typeof p.exportedAt === 'number' && Number.isFinite(p.exportedAt) && p.exportedAt >= 0)) &&
+    Object.keys(p).every(key => ['version', 'profiles', 'exportedAt'].includes(key));
 }
 
 function isStored(x: unknown): x is Stored {
@@ -111,7 +131,7 @@ function sanitizeFields(
 }
 
 export function sanitizeProfile(p: Profile): Profile {
-  if (p.kind === 'login') return { ...p, url: normalizeOrigin(p.url) || p.url };
+  if (p.kind === 'login') return { ...p, url: new URL(p.url).origin };
   return { ...p, fields: sanitizeFields(p.fields) };
 }
 
@@ -128,9 +148,11 @@ export function validateStored(raw: unknown): Stored {
   if (valid.length !== raw.profiles.length) {
     throw new Error('本地记录损坏，已保留原数据并停止写入。');
   }
+  if (new Set(valid.map(profile => profile.id)).size !== valid.length)
+    throw new Error('本地记录 ID 重复，已保留原数据并停止写入。请先导出原始数据恢复。');
   if (
     raw.profiles.length > MAX_IMPORT ||
-    raw.blacklist.some((o) => !validOrigin(o))
+    raw.blacklist.some((o) => !legacyOrigin(o))
   )
     throw new Error('本地数据超限或黑名单格式异常');
   return {

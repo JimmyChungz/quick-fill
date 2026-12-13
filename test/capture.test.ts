@@ -81,7 +81,7 @@ describe('capture pipeline', () => {
     expect(bannerCount()).toBe(0);
   });
 
-  it('asks at most once per credential on the same page', async () => {
+  it('closes only this attempt and asks again on an identical explicit submission', async () => {
     attachCapture();
     const { pw } = typeCredentials({ username: 'alice', password: 'secret' });
     pw.dispatchEvent(new Event('submit', { bubbles: true }));
@@ -97,7 +97,10 @@ describe('capture pipeline', () => {
     trackInput(pw);
     pw.dispatchEvent(new Event('submit', { bubbles: true }));
     await drain();
-    expect(bannerCount()).toBe(0);
+    expect(bannerCount()).toBe(1);
+    const puts = sentMessages.filter(message => message.type === 'qf.pending_put');
+    expect(puts).toHaveLength(2);
+    expect(puts[0].id).not.toBe(puts[1].id);
   });
 
   it('does not persist unsubmitted credentials on pagehide', async () => {
@@ -141,7 +144,7 @@ describe('capture.flushPendingBanner', () => {
 describe('SaveBanner', () => {
   it('shows and hides', () => {
     const b = new SaveBanner();
-    b.show({ origin: 'https://x.example', username: 'u', password: 'p' });
+    b.show({ origin: 'https://x.example', username: 'u' });
     expect(b.isShown()).toBe(true);
     expect(bannerCount()).toBe(1);
     b.hide();
@@ -151,7 +154,7 @@ describe('SaveBanner', () => {
 
   it('keeps the banner (and the username in it) out of reach of page scripts', () => {
     const b = new SaveBanner();
-    b.show({ origin: 'https://x.example', username: 'alice', password: 'p' });
+    b.show({ origin: 'https://x.example', username: 'alice' });
     const host = Array.from(document.documentElement.children)
       .find((c) => c.tagName === 'DIV') as HTMLElement;
     expect(host).toBeDefined();
@@ -164,31 +167,31 @@ describe('SaveBanner', () => {
   it('does not touch the persisted record when merely re-rendering', () => {
     localStore.set(PENDING_KEY, { origin: 'https://x.example', password: 'p' });
     const b = new SaveBanner();
-    b.show({ origin: 'https://x.example', username: 'u', password: 'p' });
+    b.show({ origin: 'https://x.example', username: 'u' });
     b.hide();
     expect(localStore.has(PENDING_KEY)).toBe(true);
   });
 
   it('save() asks the coordinator to save its specific operation', async () => {
     localStore.set(PENDING_KEY,{id:'fixture',origin:location.origin,username:'demo',password:'fake',createdAt:Date.now()});
-    const b=new SaveBanner(); b.show({origin:location.origin,username:'demo',password:'fake',operationId:'fixture',generation:'0'});
+    const b=new SaveBanner(); b.show({origin:location.origin,username:'demo',operationId:'fixture',generation:'0'});
     await b.save();expect(sentMessages).toMatchObject([{type:'qf.pending_save',id:'fixture'}]);
     expect(b.isShown()).toBe(false);
   });
   it('an ambiguous password-only operation never chooses an existing account', async () => {
     localStore.set(STORE_KEY,{version:1,profiles:[{id:'A',kind:'login',url:location.origin,username:'kept',password:'old',updatedAt:1}],blacklist:[]});
     localStore.set(PENDING_KEY,{id:'fixture',origin:location.origin,username:'',password:'new',createdAt:Date.now()});
-    const b=new SaveBanner();b.show({origin:location.origin,username:'',password:'new',operationId:'fixture',generation:'0'});
+    const b=new SaveBanner();b.show({origin:location.origin,username:'',operationId:'fixture',generation:'0'});
     await b.save();expect((localStore.get(STORE_KEY) as any).profiles[0].password).toBe('old');
   });
   it('blacklist() applies to its specific pending operation',async()=>{
     localStore.set(PENDING_KEY,{id:'fixture',origin:location.origin,username:'demo',password:'fake',createdAt:Date.now()});
-    const b=new SaveBanner();b.show({origin:location.origin,username:'demo',password:'fake',operationId:'fixture',generation:'0'});
+    const b=new SaveBanner();b.show({origin:location.origin,username:'demo',operationId:'fixture',generation:'0'});
     await b.blacklist();expect(sentMessages[0]).toMatchObject({type:'qf.pending_blacklist',id:'fixture'});expect(b.isShown()).toBe(false);
   });
   it('dismiss() acknowledges and drops its specific operation',async()=>{
     localStore.set(PENDING_KEY,{id:'fixture',origin:location.origin,username:'demo',password:'fake',createdAt:Date.now()});
-    const b=new SaveBanner();b.show({origin:location.origin,username:'demo',password:'fake',operationId:'fixture',generation:'0'});
+    const b=new SaveBanner();b.show({origin:location.origin,username:'demo',operationId:'fixture',generation:'0'});
     await b.dismiss();expect(localStore.has(PENDING_KEY)).toBe(false);expect(b.isShown()).toBe(false);
   });
 });

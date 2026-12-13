@@ -1,6 +1,6 @@
-快填 Quick Fill 0.6.3
+快填 Quick Fill 0.6.4
 
-更新已有扩展：保留已加载的固定目录，使用项目deploy验证更新后，在Chrome扩展卡片点击“重新加载”；确认0.6.3、ID neilinbkkjgcnflgamepebchiapfcibm。重新打开待填充网页。不要先移除扩展；移除可能删除浏览器保存的数据。
+更新已有扩展：保留已加载的固定目录，使用项目deploy验证更新后，在Chrome扩展卡片点击“重新加载”；确认0.6.4、ID neilinbkkjgcnflgamepebchiapfcibm。重新打开待填充网页。不要先移除扩展；移除可能删除浏览器保存的数据。
 
 首次安装：解压到固定目录，在Chrome扩展管理页启用开发者模式，加载直接包含manifest.json的目录。此ZIP不是商店签名包，也不会自动更新。
 
@@ -24,3 +24,5 @@
 
 
 许可证为 PolyForm Noncommercial 1.0.0，完整条款随包附于 LICENSE。商业使用须另行取得版权方授权。
+
+0.6.4 恢复前会先验证现有密码库。若无法验证，需下载加密保护文件，重新选择该文件并确认后才替换。

@@ -1,10 +1,10 @@
 /** Explicit, temporary viewing only. Never copies or stores the input value. */
-export function bindPasswordVisibility(input: HTMLInputElement, button: HTMLButtonElement): () => void {
+export function bindPasswordVisibility(input: HTMLInputElement, button: HTMLButtonElement, label = '主密码'): () => void {
   const mask = () => {
     input.type = 'password';
     button.setAttribute('aria-pressed', 'false');
-    button.setAttribute('aria-label', '显示主密码');
-    button.title = '查看主密码（继续输入时自动隐藏）';
+    button.setAttribute('aria-label', `显示${label}`);
+    button.title = `查看${label}（继续输入时自动隐藏）`;
   };
   mask();
   button.addEventListener('click', () => {
@@ -13,13 +13,17 @@ export function bindPasswordVisibility(input: HTMLInputElement, button: HTMLButt
     else {
       input.type = 'text';
       button.setAttribute('aria-pressed', 'true');
-      button.setAttribute('aria-label', '隐藏主密码');
-      button.title = '隐藏主密码';
+      button.setAttribute('aria-label', `隐藏${label}`);
+      button.title = `隐藏${label}`;
     }
     input.focus({preventScroll: true});
   });
   for (const event of ['beforeinput', 'input', 'paste', 'drop', 'compositionstart', 'change'])
     input.addEventListener(event, mask);
+  // The toggle itself takes focus before click. Keep the state intact
+  // across that transition so a second click hides the password.
+  input.addEventListener('blur', event => { if (event.relatedTarget !== button) mask(); });
+  button.addEventListener('blur', event => { if (event.relatedTarget !== input) mask(); });
   input.form?.addEventListener('submit', mask, true);
   window.addEventListener('blur', mask);
   window.addEventListener('pagehide', mask);

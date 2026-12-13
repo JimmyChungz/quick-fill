@@ -287,3 +287,24 @@ it('warns about legacy plaintext passwords without automatically opening managem
  await mount();expect(el('#popup-legacy-warning').hidden).toBe(false);expect(el('#popup-legacy-count').textContent).toContain('1');
  expect(sent.some(m=>m.type==='qf.vault_setup')).toBe(false);expect(chrome.runtime.openOptionsPage).not.toHaveBeenCalled();await click('#popup-legacy-migrate');expect(chrome.runtime.openOptionsPage).toHaveBeenCalledTimes(1);
 });
+
+it('a delayed save cannot close or re-enable a new editor after generation reset', async () => {
+  await mount('?editor=identity');
+  value('#ni-label', 'First synthetic draft');
+  deferSave = true;
+  await click('#ni-save');
+  const first = deferredSave!;
+  storageChanged({ 'qf.generation': { oldValue: 'old-generation', newValue: 'generation-one' } }, 'local');
+  await click('#retry');
+  expect(el<HTMLInputElement>('#ni-label').disabled).toBe(false);
+  value('#ni-label', 'Second synthetic draft');
+  await click('#ni-save');
+  first({ type: 'qf.profiles', profiles, generation: 'old-generation' });
+  await flush();
+  expect(el('#new-identity-form').hidden).toBe(false);
+  expect(el<HTMLInputElement>('#ni-label').value).toBe('Second synthetic draft');
+  expect(el<HTMLButtonElement>('#ni-save').disabled).toBe(true);
+  deferredSave!({ type: 'qf.profiles', profiles, generation: 'generation-one' });
+  await flush();
+  expect(el('#editor-status').textContent).toContain('已保存');
+});

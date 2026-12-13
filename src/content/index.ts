@@ -8,8 +8,8 @@ import {
   attachCapture, recordPasswordFocus, recordCredentialFocus, trackInput, clearPending, flushPendingBanner,
 } from './capture';
 import { findUsername } from '../lib/username';
-import { scopedFields, isSignupLike } from '../lib/form-policy';
-import { send, currentGeneration } from '../lib/messaging';
+import { fieldScope, scopedFields, isSignupLike } from '../lib/form-policy';
+import { send, currentGeneration, setGeneration } from '../lib/messaging';
 import { debug } from '../lib/debug';
 import type { LoginProfile, IdentityProfile, Profile, FieldToken } from '../lib/types';
 
@@ -90,12 +90,28 @@ async function refresh(): Promise<void> {
 }
 
 async function fillSelection(id: string, anchor: HTMLInputElement | HTMLTextAreaElement, generation: string, use: (profile: Profile) => void): Promise<void> {
-  const epoch = authorizationEpoch;
+  const epoch = ++authorizationEpoch;
+  const scope = fieldScope(anchor);
+  const auth = authenticationScope(anchor);
+  const token = detectField(anchor);
+  const type = anchor.type;
+  const initialValue = anchor.value;
+  const fields = authenticationFields(anchor);
+  const unchanged = fields.map(field => ({field, type: field.type, token: detectField(field), value: field.value}));
   try {
     const response = await send({ type: 'qf.fill_profile', id, generation }) as { profile?: Profile };
     if (epoch !== authorizationEpoch || generation !== currentGeneration() || !anchor.isConnected ||
         !isWritable(anchor) || isSignupLike(anchor) || isAuthenticationSignupLike(anchor)) return;
-    if (response.profile?.id === id) use(response.profile);
+    if (anchor.type !== type || detectField(anchor) !== token || anchor.value !== initialValue ||
+        scope !== fieldScope(anchor) || auth !== authenticationScope(anchor)) return;
+    const current = authenticationFields(anchor);
+    if (current.length !== fields.length || unchanged.some(({field, type, token, value}, index) =>
+      current[index] !== field || field.type !== type || detectField(field) !== token || field.value !== value)) return;
+    if (response.profile?.id === id) {
+      use(response.profile);
+      const cached = [...cache.logins, ...cache.identities].find(item => item.id === id);
+      if (cached) cached.lastUsedAt = Date.now();
+    }
   } catch { suggest.hide(); }
 }
 
@@ -120,6 +136,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   const invalidated = message.generation !== knownGeneration || message.locked;
   if (invalidated) authorizationEpoch++;
   knownGeneration = message.generation;
+  setGeneration(knownGeneration);
   refreshRevision++;
   cache = { logins: [], identities: [] };
   suggest.hide();
@@ -130,6 +147,8 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 });
 
 document.addEventListener('focusin', (ev) => {
+  authorizationEpoch++;
+  suggest.hide();
   const el = ev.target as Element;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return;
 
@@ -175,17 +194,23 @@ document.addEventListener('focusin', (ev) => {
               || (el instanceof HTMLInputElement && el.type === 'password');
             if (focusedIsPassword) {
               const u = el instanceof HTMLInputElement ? findUsername(pickScope, el) : null;
-              if (u) fillValue(u, selected.username);
-              if (!el.value) fillValue(el, selected.password);
+              if (u && authenticationFields(el).includes(u)) fillValue(u, selected.username);
+              if (!el.value && el instanceof HTMLInputElement && isPasswordField(el) &&
+                  detectField(el) === token && authenticationScope(el) === pickScope &&
+                  !isAuthenticationSignupLike(el) && authenticationFields(el).includes(el))
+                fillValue(el, selected.password);
             } else {
               // Picked from the account field itself, so fill THAT field.
               // (findUsername deliberately excludes the element it is given —
               // handing it the focused username box left it with no candidate and
               // filled nothing at all.)
-              fillValue(el, selected.username);
               const pw = authenticationFields(el).find(x => isPasswordField(x) && isWritable(x));
+              const passwordType = pw?.type;
+              fillValue(el, selected.username);
               // never clobber a password the user already typed
-              if (pw && !pw.value) fillValue(pw, selected.password);
+              if (pw && !pw.value && pw.type === passwordType && isPasswordField(pw) &&
+                  authenticationScope(el) === pickScope && !isAuthenticationSignupLike(el) &&
+                  authenticationFields(el).includes(pw)) fillValue(pw, selected.password);
             }
             clearPending();
           });
@@ -247,6 +272,7 @@ document.addEventListener('focusin', (ev) => {
 // Track input values for the capture pipeline (React/Vue may clear .value on re-render).
 document.addEventListener('input', (ev) => {
   const target = ev.target;
+  authorizationEpoch++;
   if (target instanceof HTMLElement) trackInput(target);
 }, true);
 

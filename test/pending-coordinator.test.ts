@@ -260,3 +260,98 @@ it.each([false, true])('rejects a stale second-tab save after Never Save, includ
   expect(session['qf.receipts'].B).toBeUndefined();
   expect(await call({ type: 'qf.pending_get' }, 2)).toMatchObject({ pending: null, reason: 'blacklisted' });
 });
+
+it.each(['qf.pending_save', 'qf.pending_drop', 'qf.pending_blacklist'])(
+  'keeps %s terminal across a worker restart and rejects delayed puts', async type => {
+    const put = { type: 'qf.pending_put', candidate, id: 'attempt' };
+    await call(put, 1);
+    expect(session['qf.capture-permits']).toBeUndefined();
+    const action = { type, id: put.id };
+    expect(await call(action, 1)).toMatchObject({ type: 'qf.ok' });
+    const committed = structuredClone(local);
+    expect(JSON.stringify(session['qf.receipts'])).not.toMatch(/fake-secret|demo|password|username/);
+    vi.resetModules();
+    await import('../src/background/service-worker');
+    expect(await call(action, 1)).toMatchObject({ type: 'qf.ok' });
+    expect(await call(action, 2)).toMatchObject({ type: 'qf.error' });
+    expect(await sendDirect(put, 1)).toMatchObject({ type: 'qf.error' });
+    expect(await call({ type: 'qf.capture_begin', id: put.id }, 1)).toMatchObject({ type: 'qf.error' });
+    expect(await call({ type: 'qf.pending_get' }, 1)).toMatchObject({ pending: null });
+    expect(local).toEqual(committed);
+    expect(session['qf.pending.v2']).toBeUndefined();
+  },
+);
+
+it('closes an unconfirmed permit, leaves a newer candidate alone, and acknowledges absence after clear', async () => {
+  const put = { type: 'qf.pending_put', id: 'lost', candidate };
+  const close = { type: 'qf.pending_drop', id: 'lost' };
+  await call({ type: 'qf.capture_begin', id: 'lost' }, 1);
+  expect(await call(close, 1)).toMatchObject({ type: 'qf.ok' });
+  expect(await sendDirect(put, 1)).toMatchObject({ type: 'qf.error' });
+  await call({ ...put, id: 'new' }, 1);
+  expect(await call(close, 1)).toMatchObject({ type: 'qf.ok' });
+  expect((await call({ type: 'qf.pending_get' }, 1)).pending.id).toBe('new');
+  await call({ type: 'qf.clear_all' });
+  expect(await call({ ...close, id: 'new' }, 1)).toMatchObject({ type: 'qf.ok' });
+  expect(session).toEqual({});
+});
+
+it('does not extend TTL, substitute credentials or revoke another permit on put retry', async () => {
+  const put = { type: 'qf.pending_put', id: 'first', candidate };
+  const first = await call(put, 1);
+  await call({ type: 'qf.capture_begin', id: 'next' }, 1);
+  expect(await sendDirect(put, 1)).toEqual(first);
+  expect(await sendDirect({ ...put, candidate: { ...candidate, password: 'other' } }, 1)).toMatchObject({ type: 'qf.error' });
+  expect(await sendDirect({ ...put, id: 'next' }, 1)).toMatchObject({ pending: { id: 'next' } });
+  expect(await sendDirect(put, 1)).toMatchObject({ type: 'qf.error' });
+});
+
+it('cleans all three session maps on tab close or expiry and keeps expired prompts dismissible', async () => {
+  const create = vi.spyOn(chrome.alarms, 'create');
+  const clear = vi.fn();
+  Object.assign(chrome.alarms, { clear });
+  for (const tab of [1, 2]) {
+    await call({ type: 'qf.pending_put', id: 'done-' + tab, candidate }, tab);
+    await call({ type: 'qf.pending_drop', id: 'done-' + tab }, tab);
+    await call({ type: 'qf.pending_put', id: 'active-' + tab, candidate }, tab);
+    await call({ type: 'qf.capture_begin', id: 'focus-' + tab }, tab);
+  }
+  expect(new Set(create.mock.calls.map(([key]) => key))).toEqual(new Set(['qf.pending:cleanup']));
+  tabListener(1);
+  await call({ type: 'qf.get_profiles' });
+  for (const map of Object.values(session)) {
+    expect(Object.values(map)).toMatchObject([{ tabId: 2 }]);
+    for (const item of Object.values(map) as {createdAt: number}[]) item.createdAt -= 301000;
+  }
+  alarmListener({ name: 'qf.pending:cleanup' });
+  await call({ type: 'qf.get_profiles' });
+  expect(session).toEqual({});
+  expect(clear).toHaveBeenCalledWith('qf.pending:cleanup');
+  expect(await call({ type: 'qf.pending_save', id: 'active-2' }, 2)).toMatchObject({ type: 'qf.error' });
+  expect(await call({ type: 'qf.pending_drop', id: 'active-2' }, 2)).toMatchObject({ type: 'qf.ok' });
+  expect(await sendDirect({ type: 'qf.pending_put', id: 'done-2', candidate }, 2)).toMatchObject({ type: 'qf.error' });
+});
+
+it('does not leave unscheduled credentials when alarm creation fails', async () => {
+  await call({ type: 'qf.capture_begin', id: 'alarm' }, 1);
+  vi.spyOn(chrome.alarms, 'create').mockRejectedValueOnce(Error('synthetic alarm failure'));
+  expect(await sendDirect({ type: 'qf.pending_put', id: 'alarm', candidate }, 1)).toMatchObject({ type: 'qf.error' });
+  expect(session['qf.pending.v2']).toBeUndefined();
+  expect(await call({ type: 'qf.pending_drop', id: 'alarm' }, 1)).toMatchObject({ type: 'qf.ok' });
+});
+
+it('replays a suppression acknowledgement without reviving the candidate', async () => {
+  local['qf.stored.v1'] = {version:1, profiles:[], blacklist:[candidate.origin]};
+  const message = {type:'qf.pending_put', id:'suppressed', candidate};
+  expect(await call(message, 1)).toMatchObject({pending:null, reason:'blacklisted'});
+  expect(await sendDirect(message, 1)).toMatchObject({pending:null, reason:'blacklisted'});
+  expect(session['qf.pending.v2']).toBeUndefined();
+});
+
+it('closes a superseded prompt after the newer preparation fails', async () => {
+  await call({type:'qf.pending_put', id:'first', candidate}, 1);
+  await sendDirect({type:'qf.capture_begin', id:'second'}, 1);
+  expect(await sendDirect({type:'qf.pending_put', id:'second', candidate:{...candidate,password:''}}, 1)).toMatchObject({type:'qf.error'});
+  expect(await sendDirect({type:'qf.pending_drop', id:'second'}, 1)).toMatchObject({type:'qf.ok'});
+  expect(await sendDirect({type:'qf.pending_get'}, 1)).toMatchObject({pending:null});
+});

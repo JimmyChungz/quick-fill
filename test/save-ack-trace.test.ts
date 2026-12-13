@@ -26,7 +26,7 @@ beforeEach(async () => {
   await initializeCaptureTrace();
   const { SaveBanner } = await import('../src/content/save-banner');
   banner = new SaveBanner();
-  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', password: 'synthetic-private-password', operationId, generation: '0' });
+  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', operationId, generation: '0' });
 });
 afterEach(() => banner.hide());
 
@@ -69,7 +69,7 @@ it('does not acknowledge an unexpected successful response type', async () => {
 });
 
 it('does not report a save send when preparing pending persistence failed', async () => {
-  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', password: 'synthetic-private-password', operationId, generation: '0', needsPersist: true });
+  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', operationId, generation: '0', retry: { password: 'synthetic-private-password', expiresAt: Date.now() + 60000 } });
   prepareError = true;
   await banner.save();
   expect(saveEvents().map(message => message.event)).toEqual(['save_click', 'pending_save_error']);
@@ -79,7 +79,7 @@ it('does not report a save send when preparing pending persistence failed', asyn
 
 it('does not emit save events for dismiss or blacklist actions', async () => {
   await banner.dismiss();
-  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', password: 'synthetic-private-password', operationId, generation: '0' });
+  banner.show({ origin: 'https://synthetic-private.example', username: 'synthetic-private-user', operationId, generation: '0' });
   await banner.blacklist();
   expect(saveEvents()).toEqual([]);
 });
@@ -95,4 +95,42 @@ it('emits no trace events when the user has not enabled diagnostics', async () =
   await banner.save();
   expect(banner.isShown()).toBe(false);
   expect(messages.map(message => message.type)).toEqual(['qf.pending_save']);
+});
+
+it.each(['dismiss','blacklist'] as const)('requires an explicit qf.ok for %s and permits retry on the same ID', async action => {
+  const send = chrome.runtime.sendMessage;
+  (chrome.runtime as any).sendMessage = (message: any, callback: any) => {
+    messages.push(message);
+    callback({type: 'qf.profiles'});
+  };
+  await banner[action]();
+  expect(banner.isShown()).toBe(true);
+  expect(banner.getCard()?.querySelector('[role=alert]')?.textContent).toContain('未确认');
+  chrome.runtime.sendMessage = send;
+  await banner[action]();
+  expect(banner.isShown()).toBe(false);
+  expect(messages.filter(m => m.type.startsWith('qf.pending_')).map(m => m.id)).toEqual([operationId, operationId]);
+});
+
+it('drops retry credentials as soon as preparation succeeds and retries only the save after a lost ACK', async () => {
+  const options = { origin: location.origin, username: 'synthetic-user', operationId, generation: '0',
+    retry: { password: 'synthetic-password', expiresAt: Date.now() + 60000 } };
+  banner.show(options);
+  const original = chrome.runtime.sendMessage;
+  (chrome.runtime as any).sendMessage = (message: any, callback: any) => {
+    if (message.type === 'qf.pending_put') {
+      messages.push(message);
+      callback({type: 'qf.pending', pending: { id: operationId }, generation: 'new'});
+    } else (original as any)(message, callback);
+  };
+  const saving = banner.save();
+  await Promise.resolve();
+  expect(options.retry).toBeUndefined();
+  reply(undefined);
+  await saving;
+  const retry = banner.save();
+  reply({type: 'qf.ok'});
+  await retry;
+  expect(messages.filter(m => m.type === 'qf.pending_put')).toHaveLength(1);
+  expect(messages.filter(m => m.type === 'qf.pending_save').map(m => m.generation)).toEqual(['new','new']);
 });

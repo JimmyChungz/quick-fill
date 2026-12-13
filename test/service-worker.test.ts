@@ -50,14 +50,14 @@ describe('service worker — message handling', () => {
   });
 
   it('persists an upsert and echoes the new list', async () => {
-    const res = await call({ type: 'qf.update_profile', profile: loginProfile({ id: 'new-one' }) });
+    const res = await call({ type: 'qf.update_profile', create: true, profile: loginProfile({ id: 'new-one' }) });
     expect(res.type).toBe('qf.profiles');
     expect((res.profiles as Array<{ id: string }>).map((p) => p.id)).toEqual(['new-one']);
   });
 
   it('deletes by id', async () => {
-    await call({ type: 'qf.update_profile', profile: loginProfile({ id: 'a' }) });
-    const res = await call({ type: 'qf.delete_profile', id: 'a' });
+    await call({ type: 'qf.update_profile', create: true, profile: loginProfile({ id: 'a' }) });
+    const res = await call({ type: 'qf.delete_profile', id: 'a', expectedUpdatedAt: 1 });
     expect(res.profiles).toEqual([]);
   });
 
@@ -68,7 +68,7 @@ describe('service worker — message handling', () => {
   });
 
   it('answers qf.export with an export payload', async () => {
-    await call({ type: 'qf.update_profile', profile: loginProfile() });
+    await call({ type: 'qf.update_profile', create: true, profile: loginProfile() });
     const res = await call({ type: 'qf.export' });
     expect(res.version).toBe(1);
     expect(typeof res.exportedAt).toBe('number');

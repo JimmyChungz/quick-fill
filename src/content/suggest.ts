@@ -13,8 +13,11 @@ const STYLE = `
   box-shadow: 0 4px 16px rgba(0,0,0,0.18);
   font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   color: #222;
-  min-width: 200px;
-  max-width: 320px;
+  box-sizing: border-box;
+  min-width: min(200px, calc(100vw - 16px));
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 4px 0;
   user-select: none;
   /* pointer-events is inherited: the host sets none so clicks pass through the
@@ -231,11 +234,14 @@ export class Suggest {
     if (!this.host) return;
     const r = target.getBoundingClientRect();
     // closed shadow: this.card is the only card reference we can keep.
-    const height = this.card?.getBoundingClientRect().height ?? 0;
+    const bounds = this.card?.getBoundingClientRect();
+    const height = bounds?.height ?? 0;
+    const width = bounds?.width ?? 0;
     const below = r.bottom + 2;
     const flip = height > 0 && below + height > window.innerHeight && r.top - height - 2 > 0;
-    this.host.style.left = `${r.left}px`;
-    this.host.style.top = flip ? `${r.top - height - 2}px` : `${below}px`;
+    const top = flip ? r.top - height - 2 : below;
+    this.host.style.left = Math.max(0, Math.min(r.left, window.innerWidth - width - 8)) + 'px';
+    this.host.style.top = Math.max(0, Math.min(top, window.innerHeight - height - 8)) + 'px';
   }
 
   hide(): void {

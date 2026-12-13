@@ -29,7 +29,7 @@ const PAGE_MESSAGES = new Set([
   'qf.add_blacklist', 'qf.remove_blacklist', 'qf.clear_all',
   'qf.export', 'qf.export_raw', 'qf.import',
   'qf.vault_status', 'qf.vault_setup', 'qf.vault_unlock', 'qf.vault_lock',
-  'qf.vault_change', 'qf.vault_export', 'qf.vault_restore',
+  'qf.vault_change', 'qf.vault_protect', 'qf.vault_export', 'qf.vault_restore',
 ]);
 const POPUP_MESSAGES = new Set([
   'qf.get_profiles', 'qf.update_profile', 'qf.delete_profile', 'qf.touch_profile', 'qf.vault_status', 'qf.vault_unlock',

@@ -87,8 +87,9 @@ export type Message = (
   | { type: 'qf.vault_unlock'; password: string }
   | { type: 'qf.vault_lock' }
   | { type: 'qf.vault_change'; oldPassword: string; newPassword: string }
-  | { type: 'qf.vault_export'; recovery?: boolean }
-  | { type: 'qf.vault_restore'; envelope: unknown; password: string }
+  | { type: 'qf.vault_export'; recovery?: boolean; forensic?: boolean }
+  | { type: 'qf.vault_protect'; envelope: unknown; password: string }
+  | { type: 'qf.vault_restore'; envelope: unknown; password: string; protection?: unknown; confirmed?: boolean }
   | {
       type: 'qf.profiles';
       profiles: Profile[];
@@ -116,7 +117,7 @@ export type Message = (
   | { type: 'qf.pending_drop'; id: string }
   | { type: 'qf.pending_save'; id: string }
   | { type: 'qf.pending_blacklist'; id: string }
-  | { type: 'qf.delete_profile'; id: string }
+  | { type: 'qf.delete_profile'; id: string; expectedUpdatedAt: number }
   | { type: 'qf.add_blacklist'; origin: string }
   | { type: 'qf.export' }
   | { type: 'qf.import'; payload: ExportPayload }

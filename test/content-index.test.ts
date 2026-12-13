@@ -394,3 +394,18 @@ it('keeps an independent save prompt after an ordinary write in another tab, but
   h.deliver({type: 'qf.data_changed', generation: 'next-lock', locked: true});
   expect(banner.isShown()).toBe(false);
 });
+
+it.each(['move','type','user input','switch focus'])('rejects selection after a pending field changes: %s', async change => {
+  await seed({...EMPTY,profiles:[loginProfile({url:ORIGIN})]});
+  const {p,u}=loginForm();
+  focus(p);
+  const picking=clickItem(suggestItems()[0]!);
+  if(change==='move')document.body.appendChild(document.createElement('form')).append(p);
+  if(change==='type')p.type='text';
+  if(change==='user input'){u.value='typed';u.dispatchEvent(new Event('input',{bubbles:true}));}
+  if(change==='switch focus')focus(u);
+  await picking;
+  expect(p.value).toBe('');
+  expect(u.value).toBe(change==='user input'?'typed':'');
+  Suggest.current()?.hide();
+});

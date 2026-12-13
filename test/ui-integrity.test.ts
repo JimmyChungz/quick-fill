@@ -12,6 +12,9 @@ let failure: string | undefined;
 let serverGeneration: string;
 let commitThenLoseAck: boolean;
 let rawStored: unknown;
+let deferSave: boolean;
+let respondToSave: (response: unknown) => void;
+let generationChanged: (changes: Record<string, chrome.storage.StorageChange>, area: string) => void;
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const el = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const click = async (selector: string) => { el(selector).click(); await flush(); };
@@ -27,6 +30,7 @@ beforeEach(() => {
   failure = undefined;
   serverGeneration = '0';
   commitThenLoseAck = false;
+  deferSave = false;
   rawStored = { version: 99, broken: 'original stored data' };
   vi.stubGlobal('Blob', NodeBlob);
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:raw-backup') });
@@ -35,11 +39,13 @@ beforeEach(() => {
   vi.stubGlobal('confirm', vi.fn(() => true));
   vi.stubGlobal('prompt', vi.fn(() => null));
   vi.stubGlobal('chrome', {
+    storage: { onChanged: { addListener(listener: typeof generationChanged) { generationChanged = listener; } } },
     tabs: { create: vi.fn(async () => ({})) },
     runtime: {
       sendMessage(message: any, callback: (response: unknown) => void) {
         sent.push(message);
         if (message.type === 'qf.vault_status') { queueMicrotask(() => callback({type:'qf.vault_status',enabled:false,unlocked:true,expiresAt:null})); return; }
+        if (deferSave && message.type === 'qf.update_profile') { respondToSave = callback; return; }
         let response: unknown;
         if (commitThenLoseAck && message.type === 'qf.update_profile') {
           commitThenLoseAck = false;
@@ -265,6 +271,9 @@ describe('options management integrity', () => {
     failure = 'Delete rejected';
     await click('#logins-tbody [data-act="del"]');
     expect(el('[role="alert"]').textContent).toContain('Delete rejected');
+    expect(sent.find(message => message.type === 'qf.delete_profile')).toMatchObject({
+      id: login.id, expectedUpdatedAt: login.updatedAt, generation: '0',
+    });
     expect(el('#logins-tbody').textContent).toContain('alice');
   });
 
@@ -302,5 +311,86 @@ describe('options management integrity', () => {
     expect(el('[role="alert"]').textContent).toContain('Cannot read file');
     await click('#clear');
     expect(sent).toContainEqual(expect.objectContaining({ type: 'qf.clear_all' }));
+  });
+});
+
+describe('editing while the worker is responding', () => {
+  it.each(['login', 'identity'] as const)('locks the %s editor and its row actions through refresh until a reply arrives', async kind => {
+    const table = kind === 'login' ? '#logins-tbody' : '#identities-tbody';
+    const field = kind === 'login' ? '#edit-login-username' : '#edit-identity-label';
+    await mount('options');
+    await click(`${table} [data-act="edit"]`);
+    value(field, 'Synthetic draft');
+    deferSave = true;
+    await click(`#edit-${kind}-save`);
+    await click('#retry');
+    const controls = document.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
+      `#${kind}-editor :is(input, textarea, button), ${table} button`,
+    );
+    expect(controls.length).toBeGreaterThan(4);
+    expect([...controls].every(control => control.disabled)).toBe(true);
+    await click(`${table} [data-act="edit"]`);
+    await click(`#edit-${kind}-cancel`);
+    await click(`#edit-${kind}-save`);
+    expect(sent.filter(m => m.type === 'qf.update_profile')).toHaveLength(1);
+    respondToSave({ type: 'qf.error', message: 'Synthetic save failed' });
+    await flush();
+    expect([...controls].every(control => !control.disabled)).toBe(true);
+    expect(el<HTMLInputElement>(field).value).toBe('Synthetic draft');
+    expect(el(`#${kind}-editor`).hidden).toBe(false);
+  });
+
+  it('does not let an earlier generation save acknowledgement close or unlock a newer editor', async () => {
+    await mount('options');
+    await click('#logins-tbody [data-act="edit"]');
+    deferSave = true;
+    await click('#edit-login-save');
+    const olderReply = respondToSave;
+    serverGeneration = 'after-change';
+    generationChanged({ 'qf.generation': { oldValue: '0', newValue: serverGeneration } }, 'local');
+    await click('#retry');
+    await click('#logins-tbody [data-act="edit"]');
+    value('#edit-login-username', 'New draft');
+    await click('#edit-login-save');
+    olderReply({ type: 'qf.profiles', profiles, generation: '0' });
+    await flush();
+    expect(el('#login-editor').hidden).toBe(false);
+    expect(el<HTMLInputElement>('#edit-login-username').value).toBe('New draft');
+    expect(el<HTMLButtonElement>('#edit-login-save').disabled).toBe(true);
+    respondToSave({ type: 'qf.error', message: 'Synthetic save failed' });
+    await flush();
+    expect(el<HTMLButtonElement>('#edit-login-save').disabled).toBe(false);
+  });
+
+  it.each(['popup', 'options'] as const)('remasks on input and blur, retaining the %s draft after a mismatched acknowledgement', async surface => {
+    await mount(surface, surface === 'popup' ? '?editor=login&id=login' : '');
+    if (surface === 'options') await click('#logins-tbody [data-act="edit"]');
+    const prefix = surface === 'popup' ? '#nl-' : '#edit-login-';
+    const password = el<HTMLInputElement>(prefix + 'password');
+    await click(prefix + 'reveal');
+    expect(password.type).toBe('text');
+    password.value = 'Synthetic edit';
+    password.dispatchEvent(new Event('input'));
+    expect(password.type).toBe('password');
+    await click(prefix + 'reveal');
+    password.blur();
+    expect(password.type).toBe('password');
+    await click(prefix + 'reveal');
+    window.dispatchEvent(new Event('blur'));
+    expect(password.type).toBe('password');
+    deferSave = true;
+    await click(prefix + 'save');
+    respondToSave({ type: 'qf.profiles', profiles, generation: 'different-generation' });
+    await flush();
+    expect(password.value).toBe('Synthetic edit');
+    expect(el('#error').hidden).toBe(false);
+  });
+
+  it('rejects unsupported import envelope fields before offering a merge', async () => {
+    await mount('options');
+    await importFile({ size: 100, text: async () => JSON.stringify({ version: 1, profiles: [identity], unknown: true }) });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(sent.some(message => message.type === 'qf.import')).toBe(false);
+    expect(el('#error').textContent).toContain('文件格式不正确');
   });
 });

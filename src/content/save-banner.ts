@@ -1,7 +1,7 @@
 import { traceCapture } from './trace-client';
 import { send } from '../lib/messaging';
 import { debug } from '../lib/debug';
-import type { LoginProfile } from '../lib/types';
+import type { PendingResponse } from '../lib/pending';
 
 const STYLE = `
 :host { all: initial; }
@@ -51,16 +51,11 @@ button:hover { background: #f0f7ff; }
 export type SaveBannerOptions = {
   origin: string;
   username: string;
-  password: string;
-  /**
-   * When set, the banner offers to overwrite this row instead of adding a new
-   * one — that is what keeps a re-login (or a corrected password) from stacking
-   * up duplicate entries.
-   */
-  existing?: LoginProfile;
+  existing?: PendingResponse['existing'];
   operationId?: string;
   generation?: string;
-  needsPersist?: boolean;
+  /** Retained only after an unconfirmed put, until retry, close or expiry. */
+  retry?: { password: string; expiresAt: number };
   error?: string;
 };
 
@@ -74,12 +69,21 @@ export class SaveBanner {
   private card: HTMLElement | null = null;
   private opts: SaveBannerOptions | null = null;
   private busy = false;
+  private retryTimeout: number | undefined;
   revision = 0;
   private errorNode: HTMLElement | null = null;
 
   show(opts: SaveBannerOptions): void {
     this.hide();                      // DOM only — never touches the persisted record
     this.opts = opts;
+    if (opts.retry) {
+      this.retryTimeout = window.setTimeout(() => {
+        if (this.opts === opts && opts.retry) {
+          delete opts.retry;
+          if (this.errorNode) this.errorNode.textContent = '候选已过期，请重新提交登录';
+        }
+      }, Math.max(0, opts.retry.expiresAt - Date.now()));
+    }
     this.busy = false;
     const updating = !!opts.existing;
 
@@ -148,18 +152,32 @@ export class SaveBanner {
     buttons.forEach(b => b.disabled = true);
     try {
       if (!opts.operationId) throw new Error('候选无效，请重新提交登录');
-      if (opts.needsPersist && type !== 'qf.pending_drop') {
-        await send({type: 'qf.pending_put', id: opts.operationId, candidate: {origin: opts.origin, username: opts.username, password: opts.password}, generation: opts.generation});
-        opts.needsPersist = false;
-      }
-      if (!opts.needsPersist) {
-        if (type === 'qf.pending_save') traceCapture('pending_save_sent', { operationId: opts.operationId });
-        const response = await send({type, id: opts.operationId, generation: opts.generation}) as { type?: string };
-        if (type === 'qf.pending_save') {
-          if (response.type !== 'qf.ok') throw new Error('后台未确认保存，请重试');
-          traceCapture('pending_save_ack', { operationId: opts.operationId });
+      if (opts.retry && type !== 'qf.pending_drop') {
+        if (Date.now() >= opts.retry.expiresAt) {
+          delete opts.retry;
+          throw Error('候选已过期，请重新提交登录');
         }
+        const prepared = await send({
+          type: 'qf.pending_put', id: opts.operationId, generation: opts.generation,
+          candidate: { origin: opts.origin, username: opts.username, password: opts.retry.password },
+        }) as PendingResponse;
+        if (this.opts !== opts) return;
+        if (prepared.type === 'qf.pending' && prepared.pending === null && prepared.reason) {
+          this.hide();
+          return;
+        }
+        if (prepared.type !== 'qf.pending' || prepared.pending?.id !== opts.operationId)
+          throw Error('后台未确认候选，请重新提交登录');
+        opts.generation = prepared.generation;
+        delete opts.retry;
+        window.clearTimeout(this.retryTimeout);
       }
+      // A missing put response does not imply a missing record. Always drop
+      // the operation by ID, even if the only thing left is a focus permit.
+      if (type === 'qf.pending_save') traceCapture('pending_save_sent', { operationId: opts.operationId });
+      const response = await send({type, id: opts.operationId, generation: opts.generation}) as { type?: string };
+      if (response.type !== 'qf.ok') throw Error('后台未确认操作，请重试');
+      if (type === 'qf.pending_save') traceCapture('pending_save_ack', { operationId: opts.operationId });
       if (this.opts === opts) this.hide();
     } catch (e) {
       if (type === 'qf.pending_save') traceCapture('pending_save_error', { operationId: opts.operationId, reason: 'storage-error' });
@@ -181,6 +199,8 @@ export class SaveBanner {
    *  classic form POST ask again, so it must survive an incidental re-render. */
   hide(): void {
     this.revision++;
+    window.clearTimeout(this.retryTimeout);
+    if (this.opts) delete this.opts.retry;
     this.opts = null;
     this.errorNode = null;
     this.busy = false;

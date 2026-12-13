@@ -83,15 +83,18 @@ export function installChromeMock(seed: Record<string, unknown> = {}): Harness {
     store.set(STORE_KEY, s);
     return s.profiles;
   };
-  const decidePending = (candidate: Any): {reason?: 'blacklisted'|'unchanged'; existing?: Profile} => {
+  const decidePending = (candidate: Any): {reason?: 'blacklisted'|'unchanged'; existing?: {id: string}} => {
     const stored = store.get(STORE_KEY) as Stored | undefined;
     const logins = stored?.profiles.filter((p): p is LoginProfile => p.kind === 'login' && p.url === candidate.origin) ?? [];
     if (stored?.blacklist.includes(candidate.origin)) return {reason:'blacklisted'};
     if (logins.some((p: Any) => p.username === candidate.username && p.password === candidate.password)) return {reason:'unchanged'};
     const matches = logins.filter((p: Any) => candidate.username !== '' && p.username === candidate.username);
-    return {existing: matches.length === 1 ? {...clone(matches[0]!),password:''} : undefined};
+    return {existing: matches.length === 1 ? {id: matches[0]!.id} : undefined};
   };
 
+  const metadata = (p: Any) => ({
+    id: p.id ?? 'fixture', origin: p.origin, username: p.username, generation: '0', createdAt: p.createdAt,
+  });
   const chromeMock: Any = {
     storage: {
       local,
@@ -138,7 +141,7 @@ export function installChromeMock(seed: Record<string, unknown> = {}): Harness {
               if (decision.reason) {store.delete(PENDING_KEY);res={type:'qf.pending',pending:null,generation:'0',reason:decision.reason};break;}
             }
             store.set(PENDING_KEY, {...clone(msg.candidate), id: msg.id, generation: msg.generation ?? '0', tabId: 1, createdAt: Date.now()});
-            res = {type: 'qf.pending', pending: clone(store.get(PENDING_KEY)), existing: decidePending(msg.candidate).existing, generation: '0'};
+            res = {type: 'qf.pending', pending: metadata(store.get(PENDING_KEY)), existing: decidePending(msg.candidate).existing, generation: '0'};
             break;
           case 'qf.pending_get': {
             const p = store.get(PENDING_KEY) as Any;
@@ -146,14 +149,17 @@ export function installChromeMock(seed: Record<string, unknown> = {}): Harness {
             const valid = store.get(PENDING_KEY) as Any;
             const decision = valid && valid.origin === location.origin ? decidePending(valid) : {};
             if (decision.reason) store.delete(PENDING_KEY);
-            res = {type: 'qf.pending', pending: valid && valid.origin === location.origin && !decision.reason ? {...clone(valid), id: valid.id ?? 'fixture', generation: '0'} : null, ...decision, generation: '0'};
+            res = {type: 'qf.pending', pending: valid && valid.origin === location.origin && !decision.reason ? metadata(valid) : null, ...decision, generation: '0'};
             break;
           }
           case 'qf.pending_drop':
           case 'qf.pending_save':
           case 'qf.pending_blacklist': {
             const p = store.get(PENDING_KEY) as Any;
-            if (!p || (p.id ?? 'fixture') !== msg.id) {res={type:'qf.error',message:'missing pending'}; break;}
+            if (!p || (p.id ?? 'fixture') !== msg.id) {
+              res = msg.type === 'qf.pending_drop' ? {type:'qf.ok',generation:'0'} : {type:'qf.error',message:'missing pending'};
+              break;
+            }
             if (msg.type === 'qf.pending_save') {
               const s = store.get(STORE_KEY) as Stored | undefined;
               const matches = s?.profiles.filter((x: Any) => x.kind === 'login' && x.url === p.origin && p.username !== '' && x.username === p.username) ?? [];

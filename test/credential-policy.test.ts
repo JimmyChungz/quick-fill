@@ -22,7 +22,7 @@ it.each(['update','import','pending'])('fresh install cannot persist login passw
 it('preserves legacy data for reading and rejects new plaintext credential updates',async()=>{
  const previous={version:1,profiles:[loginProfile()],blacklist:[]};h.store.set(STORE_KEY,previous);
  expect((await call({type:'qf.get_profiles'})).profiles).toEqual(previous.profiles);
- expect(await call({type:'qf.update_profile',profile:loginProfile({password:'Synthetic-changed'})})).toMatchObject({type:'qf.error'});
+ expect(await call({type:'qf.update_profile',create:false,expectedUpdatedAt:previous.profiles[0]!.updatedAt,profile:loginProfile({password:'Synthetic-changed'})})).toMatchObject({type:'qf.error'});
  expect(h.store.get(STORE_KEY)).toEqual(previous);
 });
 it('allows identity-only writes without silently setting a master password',async()=>{
@@ -40,4 +40,12 @@ it.each(['current-password','new-password'])('identity credential field %s is re
  expect(JSON.stringify(h.store.get(STORE_KEY) ?? null)).not.toContain('Synthetic-bypass-secret');
  expect(await call({type:'qf.update_profile',profile,create:true})).toMatchObject({type:'qf.error'});
  expect(JSON.stringify(h.store.get(STORE_KEY) ?? null)).not.toContain('Synthetic-bypass-secret');
+});
+
+it('rejects credentials hidden in extra profile keys in both editor and import messages', async () => {
+  const profile = { id: 'synthetic-id', kind: 'identity', label: 'Synthetic', fields: {}, password: 'Synthetic-extraneous' };
+  expect(await call({ type: 'qf.update_profile', profile, create: true })).toMatchObject({ type: 'qf.error' });
+  expect(await call({ type: 'qf.import', payload: { version: 1, profiles: [profile] } }))
+    .toMatchObject({ type: 'qf.profiles', imported: 0, rejected: 1 });
+  expect(h.store.has(STORE_KEY)).toBe(false);
 });

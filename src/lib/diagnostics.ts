@@ -13,7 +13,8 @@ export function storageSummary(
   return {
     id,
     version,
-    keys: Object.keys(data),
+    encrypted: store?.format === 'qf-vault',
+    clearInterrupted: data['qf.clear-interrupted'] === true,
     hasStore: Object.prototype.hasOwnProperty.call(data, 'qf.stored.v1'),
     schema: typeof store?.version === 'number' ? store.version : null,
     profilesCount: profiles?.length ?? null,

@@ -32,7 +32,7 @@ function repository(t) {
 }
 
 test('selects only public source inputs, maps the public README, and excludes private/output paths', () => {
-  const allowed = ['LICENSE', '.nvmrc', '.gitignore', 'src/main.ts', 'public/icon.png', 'test/example.test.ts', 'scripts/build.mjs', '.github/workflows/verify.yml', 'package.json', 'package-lock.json', 'manifest.json', 'tsconfig.json', 'vitest.config.ts', 'esbuild.config.mjs', 'AGENTS.md', 'PRODUCT.md', 'docs/PRIVACY.md', 'docs/SECURITY.md', 'docs/ARCHITECTURE.md'];
+  const allowed = ['LICENSE', '.nvmrc', '.gitignore', 'src/main.ts', 'public/icons/icon-16.png', 'test/example.test.ts', 'scripts/build.mjs', '.github/workflows/verify.yml', 'package.json', 'package-lock.json', 'manifest.json', 'tsconfig.json', 'vitest.config.ts', 'esbuild.config.mjs', 'AGENTS.md', 'PRODUCT.md', 'docs/PRIVACY.md', 'docs/SECURITY.md', 'docs/ARCHITECTURE.md'];
   const denied = ['.git/config', 'dist/content.js', '.build/extension/content.js', 'node_modules/pkg/index.js', 'releases/source.zip', 'release-evidence/result.json', 'docs/HandOff.md', 'docs/private-notes.md', 'exports/vault.json', '../src/outside.ts', '/src/absolute.ts', 'src/../private.ts', 'src/.env', 'src/.env.local', 'public/private.pem', 'scripts/signing.key', 'src/backups/profile.json', 'src/exports/profile.json', 'test/credentials.json', 'src/HandOff-export.json', 'public/source.js.map'];
   const selected = selectPublicFiles([...allowed, ...denied, 'docs/PUBLIC_README.md']);
   assert.deepEqual(selected, [...allowed.map(source => ({ source, path: source })), { source: 'docs/PUBLIC_README.md', path: 'README.md' }, { source: 'docs/PUBLIC_README.md', path: 'docs/PUBLIC_README.md' }].sort((a, b) => a.path.localeCompare(b.path)));
@@ -168,4 +168,21 @@ test('recognizes additional high-confidence API and signed-token patterns withou
  const inputs=[['AIza','A'.repeat(35)].join(''),['xoxb','-', 'B'.repeat(30)].join(''),['eyJ','C'.repeat(20),'.','D'.repeat(20),'.','E'.repeat(25)].join('')];
  assert.deepEqual(scanText(inputs.join(' ')).sort(),['google-api-key','jwt-token','slack-token']);
  assert(inputs.every(input=>!JSON.stringify(scanText(input)).includes(input)));
+});
+
+test('excludes arbitrary artifacts, logs, data and unreviewed binary assets', () => {
+  assert.deepEqual(selectPublicFiles(['test/debug.log','test/network.har','src/dump.json',
+    'public/notes.md','public/photos.png','scripts/data.bin','test/result.zip']), []);
+  assert.ok(scanText(['https:', '', 'portal.business.org', 'login'].join('/')).includes('external-host'));
+});
+test('public history checks commit metadata and rejects unexpected tracked files', t => {
+  const repo = repository(t);
+  repo.put('src/debug.log','fixture');
+  repo.git('add','src/debug.log');
+  repo.git('commit','-qm',['confirmed','with','the','owner'].join(' '));
+  const scan=repo.run('--scan-only','--public-history');
+  assert.equal(scan.status,1);
+  const rules=repo.evidence().findings.map(item=>item.rule);
+  assert.ok(rules.includes('internal-context'));
+  assert.ok(rules.includes('unexpected-public-path'));
 });

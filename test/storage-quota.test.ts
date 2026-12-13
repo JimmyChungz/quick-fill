@@ -57,9 +57,10 @@ it('preflights corrupt-primary forensic preservation together with recovery and 
  const vault=await import('../src/background/vault');
  await vault.setupVault('Synthetic-Master-42!');const backup=await vault.exportVault();
  local[KEY]={broken:'x'.repeat(4*1024*1024)};
- local[CORRUPT]={existing:'synthetic-forensic-copy'};
+ expect(local[CORRUPT]).toBeUndefined();
+ const protection=await vault.protectVault(backup,'Synthetic-Master-42!');
  const before=structuredClone({local,session});
- await expect(vault.restoreVault(backup,'Synthetic-Master-42!')).rejects.toThrow('密码库容量不足');
+ await expect(vault.restoreVault(backup,'Synthetic-Master-42!',{protection,confirmed:true})).rejects.toThrow('密码库容量不足');
  expect({local,session}).toEqual(before);
 });
 
@@ -98,4 +99,19 @@ it('uses the ten MiB default and all stored data when byte accounting is unavail
  const before=structuredClone(local);
  await expect(ensureLocalCapacity({synthetic:'small'})).rejects.toThrow('密码库容量不足');
  expect(local).toEqual(before);
+});
+
+it('retains the existing recovery when only a primary update fits, without bypassing capacity errors',async()=>{
+ const vault=await import('../src/background/vault');
+ await vault.setupVault('Synthetic-Master-42!');
+ const backup=await vault.exportVault(true);
+ await vault.writeVaultData({...fixture,profiles:[{...fixture.profiles[0],password:'a'.repeat(4000)}]});
+ (chrome.storage.local as any).QUOTA_BYTES=10000;
+ await vault.writeVaultData({...fixture,profiles:[{...fixture.profiles[0],password:'b'.repeat(4000)}]});
+ expect(await vault.exportVault(true)).toEqual(backup);
+ expect(await vault.readVaultData()).toMatchObject({profiles:[{password:'b'.repeat(4000)}]});
+ const before=structuredClone({local,session});
+ (chrome.storage.local as any).getBytesInUse=async()=>NaN;
+ await expect(vault.writeVaultData(fixture)).rejects.toThrow('无法检查密码库容量');
+ expect({local,session}).toEqual(before);
 });

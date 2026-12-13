@@ -10,6 +10,13 @@ const ROOT_FILES = new Set([
   'vitest.config.ts', 'esbuild.config.mjs', 'AGENTS.md', 'PRODUCT.md',
   'docs/PRIVACY.md', 'docs/SECURITY.md', 'docs/ARCHITECTURE.md', 'docs/PUBLIC_README.md', 'qa/login-fixture-server.mjs',
 ]);
+// Only reviewed binary assets may enter a public snapshot.
+const icons = new Map([
+  ['public/icons/icon-128.png', '65e2007ed5fc5792a5cc93a6c6e4054a156a298fce8b83d9cc427557f5415e18'],
+  ['public/icons/icon-16.png', '6cc85b5ae664dcf7af5a4e9f542fde051a13640f851a21e7455bd1a5c61a0bff'],
+  ['public/icons/icon-32.png', '32e40cbc88e4536be432916f44ce9a5aafe2f6d898f750dc2280a37c8652096e'],
+  ['public/icons/icon-48.png', '11e7308c5cf71b804e4e1782e274673f93eeaabdf865cdb04cc56f10b1740942'],
+]);
 const REQUIRED = ['LICENSE', '.nvmrc', '.gitignore', 'package.json', 'manifest.json', 'docs/PRIVACY.md', 'docs/SECURITY.md', 'docs/ARCHITECTURE.md', 'docs/PUBLIC_README.md'];
 const PRIVATE_PATH = /(^|\/)(?:\.git|dist|\.build|node_modules|releases|release-evidence|evidence|backups?|exports?|handoffs?)(\/|$)/i;
 const PRIVATE_FILE = /(?:handoff.*|(?:.*[-_.])?(?:backup|export|credentials)(?:[-_.].*)?)\.(?:json|txt|md|zip)$/i;
@@ -33,7 +40,12 @@ export function selectPublicFiles(paths) {
     if (typeof path !== 'string' || path.startsWith('/') || /[\\\x00-\x1f]/.test(path)
       || path.split('/').some(part => part === '.' || part === '..' || part === '') || privatePath(path)) return false;
     if (/(^|\/)\.env(?:\.|$)/i.test(path) || /\.(?:pem|key|p12|pfx|jks|keystore|zip|crx|map|sqlite|db)$/i.test(path)) return false;
-    return ROOT_FILES.has(path) || /^(?:src|public|test|scripts|\.github)\//.test(path);
+    return ROOT_FILES.has(path) || icons.has(path)
+      || /^(?:src|test)\/[\w./-]+\.ts$/.test(path)
+      || /^test\/(?:browser\/[\w-]+\.e2e|[\w-]+\.test)\.mjs$/.test(path)
+      || /^scripts\/[\w-]+\.mjs$/.test(path)
+      || /^public\/(?:[\w-]+\.(?:css|html)|INSTALL\.txt)$/.test(path)
+      || /^\.github\/(?:workflows\/verify\.yml|ISSUE_TEMPLATE\/bug_report\.md)$/.test(path);
   }).flatMap(source => source === 'docs/PUBLIC_README.md'
     // Keep the canonical template too: the exported project must be able to
     // run its own scanner/exporter without the private repository present.
@@ -52,6 +64,13 @@ export function scanText(text) {
   const addresses = text.match(/\b[A-Z0-9._%+-]+@(?:[A-Z0-9-]+\.)+[A-Z]{2,}\b/gi) ?? [];
   if (addresses.some(address => !/^(?:example\.(?:com|org|net)|(?:[a-z0-9-]+\.)*(?:example|test|invalid|localhost)|users\.noreply\.github\.com)$/i.test(address.split('@')[1]))) {
     rules.push('contact-address');
+  }
+  const hosts = text.matchAll(/https?:\/\/(?:[^/\s"'@]*@)?([a-z0-9.-]+\.[a-z0-9-]+)/gi);
+  for (const [, host] of hosts) {
+    if (!/^(?:127\.0\.0\.1|(?:[\w-]+\.)*(?:example|invalid|test|local|example\.(?:net|org|com))|github\.com|developer\.chrome\.com|developer\.mozilla\.org|cheatsheetseries\.owasp\.org|polyformproject\.org|registry\.npmjs\.org|opencollective\.com|tidelift\.com)$/i.test(host)) {
+      rules.push('external-host');
+      break;
+    }
   }
   return rules;
 }
@@ -82,13 +101,24 @@ function scanHistory(root, publicHistory) {
   const seen = new Set(), findings = [];
   let textBlobs = 0;
   for (const commit of commits) {
+    if (publicHistory) {
+      const metadata = git(root, ['show', '-s', '--format=%an%n%ae%n%cn%n%ce%n%B', commit]);
+      for (const rule of scanText(metadata)) findings.push(finding('commit-metadata', rule, commit));
+    }
     for (const entry of list(git(root, ['ls-tree', '-r', '-z', '--full-tree', commit]))) {
       const tab = entry.indexOf('\t');
       const [, type, oid] = entry.slice(0, tab).split(' '), path = entry.slice(tab + 1);
+      const retiredWorkflow = path === '.github/workflows/repository-maintenance.yml'
+        && oid === '7b92bbc058a89ff47e953cf1779c2ada81d9b60e';
+      if (publicHistory && !retiredWorkflow && path !== 'README.md' && !selectPublicFiles([path]).length)
+        findings.push(finding('tracked-file', 'unexpected-public-path', commit));
       if (type !== 'blob' || seen.has(oid)) continue;
       seen.add(oid);
       const bytes = git(root, ['cat-file', 'blob', oid], true);
-      if (bytes.includes(0)) continue;
+      if (bytes.includes(0)) {
+        if (publicHistory && icons.get(path) !== sha256(bytes)) findings.push(finding('asset', 'unreviewed-binary', commit));
+        continue;
+      }
       textBlobs++;
       // Private source exports scan selected content and historical secrets.
       // A public repository also checks its entire reachable history for context.
@@ -151,6 +181,10 @@ function main() {
   const sourceCommit = git(root, ['rev-parse', 'HEAD']).trim();
   const paths = list(git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']));
   const selected = selectPublicFiles(paths), findings = [], sources = [];
+  if (args.includes('--public-history')) {
+    const allowedPaths = new Set(selected.map(file => file.path));
+    if (paths.some(path => !allowedPaths.has(path))) findings.push(finding('tracked-file', 'unexpected-public-path'));
+  }
   for (const required of REQUIRED) {
     if (!paths.includes(required) || !existsSync(join(root, required))) findings.push(finding(required, 'required-file-missing'));
   }
@@ -162,6 +196,8 @@ function main() {
     if (!stat.isFile()) { findings.push(finding(file.source, 'unsupported-file-type')); continue; }
     const bytes = readFileSync(path);
     sources.push({ ...file, bytes, mode: stat.mode });
+    if ((bytes.includes(0) || icons.has(file.path)) && icons.get(file.path) !== sha256(bytes))
+      findings.push(finding(file.path, 'unreviewed-binary'));
     if (!bytes.includes(0)) for (const rule of scanText(bytes.toString('utf8'))) findings.push(finding(file.source, rule));
   }
   const history = scanHistory(root, args.includes('--public-history'));
@@ -185,7 +221,9 @@ function main() {
   const evidence = join(root, 'release-evidence');
   mkdirSync(evidence, { recursive: true });
   writeFileSync(join(evidence, `public-source-scan-${version}.json`), JSON.stringify(record, null, 2) + '\n');
-  console.log(JSON.stringify(record, null, 2));
+  // CI logs must never print file names or values from rejected inputs.
+  console.log(JSON.stringify({status:record.status, currentFiles:record.currentFiles,
+    rules:[...new Set(findings.map(item => item.rule))]}, null, 2));
   if (findings.length) process.exitCode = 1;
 }
 

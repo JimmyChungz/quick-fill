@@ -87,6 +87,7 @@ it('returns one requested profile only after origin and generation validation', 
   expect(result.profiles).toBeUndefined();
   expect(JSON.stringify(result)).not.toContain('synthetic-private');
   expect((h.store.get(STORE_KEY) as Stored).profiles[0]!.updatedAt).toBe(1);
+  await call({type:'qf.get_profiles'});
   expect((h.store.get(STORE_KEY) as Stored).profiles[0]!.lastUsedAt).toBeGreaterThan(1);
 });
 
@@ -102,7 +103,7 @@ it('rejects content requests from a forged runtime ID or subframe', async () => 
 });
 
 it('broadcasts metadata without stored values after a record changes', async () => {
-  await call({ type: 'qf.update_profile', profile: {id:'identity',kind:'identity',label:'Updated synthetic label',fields:{email:'synthetic-new@example.test'},updatedAt:Date.now()} });
+  await call({ type: 'qf.update_profile', create:false, expectedUpdatedAt:1, profile: {id:'identity',kind:'identity',label:'Updated synthetic label',fields:{email:'synthetic-new@example.test'},updatedAt:Date.now()} });
   await h.pump();
   await call({ type: 'qf.get_profiles' });
   expect(sendToTab).toHaveBeenCalled();
@@ -116,8 +117,12 @@ it('broadcasts metadata without stored values after a record changes', async () 
 it('redacts saved passwords from pending decisions and rechecks duplicate and blacklist on replay', async () => {
   await call({ type: 'qf.capture_begin', id: 'synthetic-operation' }, content);
   const result = await call({ type: 'qf.pending_put', id: 'synthetic-operation', candidate: { origin: 'https://site.example', username: 'alice', password: 'synthetic-submitted' } }, content);
-  expect(result.existing).toMatchObject({ id: 'L1', password: '' });
-  expect(JSON.stringify(result)).not.toContain('synthetic-login-secret');
+  expect(result.existing).toEqual({ id: 'L1' });
+  const initialReplay = await call({ type: 'qf.pending_get' }, content);
+  for (const response of [result, initialReplay]) {
+    expect(response.pending).toMatchObject({ id: 'synthetic-operation', username: 'alice' });
+    expect(JSON.stringify(response)).not.toMatch(/password|synthetic-login-secret|synthetic-submitted/);
+  }
   h.setStored({ ...fixture, blacklist: ['https://site.example'] });
   const replay = await call({ type: 'qf.pending_get' }, content);
   expect(replay).toMatchObject({ pending: null, reason: 'blacklisted' });
@@ -144,7 +149,7 @@ it('routes vault controls only through the management sender and blocks fill/cap
 const diagnostics = { id, url: `chrome-extension://${id}/diagnostics.html`, frameId: 0 };
 const popup = { id, url: `chrome-extension://${id}/popup.html` };
 
-it.each(['qf.get_profiles', 'qf.update_profile', 'qf.delete_profile', 'qf.touch_profile', 'qf.add_blacklist', 'qf.remove_blacklist', 'qf.clear_all', 'qf.export', 'qf.export_raw', 'qf.import', 'qf.vault_status', 'qf.vault_setup', 'qf.vault_unlock', 'qf.vault_lock', 'qf.vault_change', 'qf.vault_export', 'qf.vault_restore'])('denies diagnostics management %s before reading data', async type => {
+it.each(['qf.get_profiles', 'qf.update_profile', 'qf.delete_profile', 'qf.touch_profile', 'qf.add_blacklist', 'qf.remove_blacklist', 'qf.clear_all', 'qf.export', 'qf.export_raw', 'qf.import', 'qf.vault_status', 'qf.vault_setup', 'qf.vault_unlock', 'qf.vault_lock', 'qf.vault_change', 'qf.vault_export', 'qf.vault_protect', 'qf.vault_restore'])('denies diagnostics management %s before reading data', async type => {
   const reads = vi.spyOn(chrome.storage.local, 'get');
   const before = structuredClone(h.store.get(STORE_KEY));
   expect(await call({ type }, diagnostics)).toMatchObject({ type: 'qf.error' });
@@ -152,7 +157,7 @@ it.each(['qf.get_profiles', 'qf.update_profile', 'qf.delete_profile', 'qf.touch_
   expect(h.store.get(STORE_KEY)).toEqual(before);
 });
 
-it.each(['qf.clear_all', 'qf.export', 'qf.export_raw', 'qf.import', 'qf.vault_setup', 'qf.vault_lock', 'qf.vault_change', 'qf.vault_export', 'qf.vault_restore'])('denies popup excess capability %s before reading data', async type => {
+it.each(['qf.clear_all', 'qf.export', 'qf.export_raw', 'qf.import', 'qf.vault_setup', 'qf.vault_lock', 'qf.vault_change', 'qf.vault_export', 'qf.vault_protect', 'qf.vault_restore'])('denies popup excess capability %s before reading data', async type => {
   const reads = vi.spyOn(chrome.storage.local, 'get');
   expect(await call({ type }, popup)).toMatchObject({ type: 'qf.error' });
   expect(reads).not.toHaveBeenCalled();
@@ -175,7 +180,7 @@ it('preserves popup profile access and diagnostics dedicated trace permissions',
   expect((await call({ type: 'qf.trace_read' }, { ...diagnostics, frameId: 1 })).type).toBe('qf.error');
 });
 
-it.each(['qf.get_profiles', 'qf.export', 'qf.export_raw', 'qf.clear_all', 'qf.vault_status', 'qf.vault_setup', 'qf.vault_unlock', 'qf.vault_export', 'qf.vault_restore'])('denies unlock frame management %s before reading data', async type => {
+it.each(['qf.get_profiles', 'qf.export', 'qf.export_raw', 'qf.clear_all', 'qf.vault_status', 'qf.vault_setup', 'qf.vault_unlock', 'qf.vault_export', 'qf.vault_protect', 'qf.vault_restore'])('denies unlock frame management %s before reading data', async type => {
   const reads = vi.spyOn(chrome.storage.local, 'get');
   const sender = { id, url: `chrome-extension://${id}/unlock.html?nonce=synthetic-nonce`, frameId: 1, tab: { id: 7 } } as chrome.runtime.MessageSender;
   expect(await call({ type }, sender)).toMatchObject({ type: 'qf.error' });
@@ -204,11 +209,11 @@ it('fills when recency persistence fails with an ordinary storage error', async 
   });
 });
 
-it('fills when local records become corrupt during the recency read', async () => {
+it('fills when local records become corrupt during final authorization', async () => {
   const get = chrome.storage.local.get.bind(chrome.storage.local);
   let primaryReads = 0;
   vi.spyOn(chrome.storage.local, 'get').mockImplementation((async (key: string) => {
-    if (key === STORE_KEY && ++primaryReads === 2) h.store.set(STORE_KEY, { version: 99 });
+    if (key === STORE_KEY && ++primaryReads === 3) h.store.set(STORE_KEY, { version: 99 });
     return get(key);
   }) as any);
   expect(await call({ type: 'qf.fill_profile', id: 'L1' }, content)).toMatchObject({
@@ -229,7 +234,7 @@ it('still blocks fill when the encrypted vault locks before the record is read',
   });
 });
 
-it.each(['expiry', 'unlock revocation', 'generation rotation'])('blocks fill after %s during the recency read', async fault => {
+it.each(['expiry', 'unlock revocation', 'generation rotation'])('blocks fill after %s during final authorization', async fault => {
   const setup = await call({ type: 'qf.vault_setup', password: 'Synthetic-Master-42!' });
   await call({ type: 'qf.get_profiles' });
   const get = chrome.storage.local.get.bind(chrome.storage.local);
@@ -257,7 +262,7 @@ it('blocks fill if the final authorization state cannot be read', async () => {
   const get = chrome.storage.local.get.bind(chrome.storage.local);
   let primaryReads = 0;
   vi.spyOn(chrome.storage.local, 'get').mockImplementation((async (key: string) => {
-    if (key === STORE_KEY && ++primaryReads >= 4) throw Error('synthetic authority read failure');
+    if (key === STORE_KEY && ++primaryReads >= 2) throw Error('synthetic authority read failure');
     return get(key);
   }) as any);
   expect(await call({ type: 'qf.fill_profile', id: 'L1' }, content)).toMatchObject({ type: 'qf.error' });
@@ -296,4 +301,40 @@ it('rejects a lease that expires during the final generation read', async()=>{
   const value=await get(key);if(key==='qf.generation'&&++generationReads===2)now.mockReturnValue(setup.expiresAt+1);return value;
  }) as any);
  try{expect(await call({type:'qf.fill_profile',id:'L1',generation:setup.generation},content)).toMatchObject({type:'qf.error'});}finally{now.mockRestore();}
+});
+
+it.each(['qf.get_profiles','qf.export','qf.content_profiles'])('withholds %s when a lease expires during response preparation', async type => {
+  const setup = await call({type:'qf.vault_setup',password:'Synthetic8!'});
+  await call({type:'qf.vault_status'});
+  let reads = 0;
+  const get = chrome.storage.local.get.bind(chrome.storage.local);
+  const now = vi.spyOn(Date, 'now');
+  vi.spyOn(chrome.storage.local,'get').mockImplementation((async(key:string)=>{
+    const data = await get(key);
+    if(key === 'qf.generation' && ++reads === 2) now.mockReturnValue(setup.expiresAt + 1);
+    return data;
+  }) as any);
+  try {
+    const result = await call({type}, type === 'qf.content_profiles' ? content : page);
+    expect(result.type).toBe('qf.error');
+    expect(result.profiles).toBeUndefined();
+  } finally { now.mockRestore(); }
+});
+
+it('returns the selected record before a slow usage update and avoids a global refresh', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const set = chrome.storage.local.set.bind(chrome.storage.local);
+  vi.spyOn(chrome.storage.local, 'set').mockImplementation((async (changes: Record<string,unknown>) => {
+    await gate;
+    await set(changes);
+  }) as any);
+  const request = call({type:'qf.fill_profile', id:'identity'},content);
+  try {
+    const result = await Promise.race([request, new Promise(resolve=>setTimeout(()=>resolve(null),150))]);
+    expect(result).toMatchObject({type:'qf.profile'});
+  } finally { release(); }
+  await request;
+  await call({type:'qf.get_profiles'});
+  expect(sendToTab).not.toHaveBeenCalled();
 });

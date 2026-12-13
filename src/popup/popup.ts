@@ -1,6 +1,6 @@
 import {countLegacyPasswords} from '../lib/legacy-status';
 import {bindPasswordVisibility} from '../lib/password-visibility';
-import { send, currentGeneration } from '../lib/messaging';
+import { send, currentGeneration, setGeneration } from '../lib/messaging';
 import { normalizeOrigin } from '../lib/origin';
 import type { Profile, LoginProfile, IdentityProfile, IdentityToken } from '../lib/types';
 
@@ -12,6 +12,7 @@ let editorStarted = false;
 let editorActive = false;
 let originalValues = '';
 let stateRevision = 0;
+let latestRead = 0;
 let maskMaster = () => {};
 
 const identityFields: Record<string, IdentityToken> = {
@@ -57,10 +58,12 @@ async function run(action: () => Promise<void>, button?: HTMLButtonElement): Pro
   const controls = button?.closest('.form-panel')?.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input, button');
   if (controls) for (const control of controls) control.disabled = true;
   else if (button) button.disabled = true;
-  try { await action(); } catch (error) { showError(error); }
+  const revision = stateRevision;
+  try { await action(); } catch (error) { if (revision === stateRevision) showError(error); }
   finally {
-    if (controls) for (const control of controls) control.disabled = false;
-    else if (button) button.disabled = false;
+    if (controls) {
+      if (revision === stateRevision) for (const control of controls) control.disabled = false;
+    } else if (button) button.disabled = false;
   }
 }
 
@@ -76,10 +79,7 @@ function showOnlyPanel(panelId: string | null): void {
 }
 
 const passwordField = (): HTMLInputElement => $('#nl-password');
-function maskPassword(): void {
-  passwordField().type = 'password';
-  $('#nl-reveal').setAttribute('aria-pressed', 'false');
-}
+const maskPassword = bindPasswordVisibility(passwordField(), $('#nl-reveal'), '密码');
 function clearLoginForm(): void {
   for (const id of ['origin', 'username', 'password']) $<HTMLInputElement>(`#nl-${id}`).value = '';
   maskPassword();
@@ -152,10 +152,19 @@ function editIdentity(p: IdentityProfile): void {
   setEdit($('#ni-save'), p);
   $<HTMLInputElement>('#ni-label').focus();
 }
+function invalidateEditor(): void {
+  stateRevision++;
+  // A previous write may still be waiting for a reply. Release its controls
+  // now so that a newly opened editor owns its own pending state.
+  for (const control of document.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.form-panel :is(input, button)'))
+    control.disabled = false;
+}
+
 function showUnlock(locked: boolean): void {
   $('#vault-unlock-panel').hidden = !locked;
   if (!editorKind) for (const id of ['popup-header', 'record-list', 'popup-actions']) $(`#${id}`).hidden = locked;
   if (locked) {
+    invalidateEditor();
     $('#logins').replaceChildren(); $('#identities').replaceChildren();
     clearLoginForm(); clearIdentityForm(); showOnlyPanel(null);
     editorActive = false; editorStarted = false; originalValues = '';
@@ -166,15 +175,16 @@ function showUnlock(locked: boolean): void {
 
 async function refresh(): Promise<void> {
   const openingRevision = stateRevision;
+  const read = ++latestRead;
   const status = await send({type: 'qf.vault_status'}) as {type: string; enabled: boolean; unlocked: boolean};
-  if (openingRevision !== stateRevision) return;
+  if (openingRevision !== stateRevision || read !== latestRead) return;
   if (status.type !== 'qf.vault_status' || typeof status.enabled !== 'boolean' || typeof status.unlocked !== 'boolean')
     throw new Error('无法读取密码库状态，请重试');
   $('#popup-legacy-warning').hidden = true;
   showUnlock(status.enabled && !status.unlocked);
   if (status.enabled && !status.unlocked) return;
   const profiles = await getProfiles();
-  if (openingRevision !== stateRevision) return;
+  if (openingRevision !== stateRevision || read !== latestRead) return;
   const legacyCount = status.enabled ? 0 : countLegacyPasswords(profiles);
   $('#popup-legacy-warning').hidden = legacyCount === 0;
   $('#popup-legacy-count').textContent = legacyCount ? `检测到 ${legacyCount} 条包含密码的旧版未加密记录。请设置主密码后迁移。` : '';
@@ -206,7 +216,8 @@ async function refresh(): Promise<void> {
 function resetForGenerationChange(changes: Record<string, chrome.storage.StorageChange>, area: string): void {
   const change = changes['qf.generation'];
   if (area !== 'local' || !change || change.oldValue === change.newValue) return;
-  stateRevision++;
+  invalidateEditor();
+  setGeneration(typeof change.newValue === 'string' ? change.newValue : '0');
   maskMaster();
   $<HTMLInputElement>('#popup-master-password').value = '';
   $('#logins').replaceChildren();
@@ -258,15 +269,10 @@ async function init(): Promise<void> {
 
   $('#search').addEventListener('input', () => { void run(refresh); });
   $('#retry').addEventListener('click', () => { void run(refresh); });
-  $('#nl-reveal').addEventListener('click', () => {
-    const pw = passwordField();
-    pw.type = pw.type === 'password' ? 'text' : 'password';
-    $('#nl-reveal').setAttribute('aria-pressed', String(pw.type === 'text'));
-    pw.focus();
-  });
   $('#new-login').addEventListener('click', () => { void run(() => openEditor('login'), $<HTMLButtonElement>('#new-login')); });
   $('#nl-cancel').addEventListener('click', cancelEditor);
   $('#nl-save').addEventListener('click', () => { void run(async () => {
+    maskPassword();
     const origin = normalizeOrigin($<HTMLInputElement>('#nl-origin').value.trim());
     if (!origin) { $<HTMLInputElement>('#nl-origin').focus(); throw new Error('请输入有效的 http(s) 网站地址'); }
     const button = $<HTMLButtonElement>('#nl-save');

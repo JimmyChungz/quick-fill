@@ -18,11 +18,13 @@ it('a failed final empty-primary commit keeps the old primary and can be retried
  const storage=await import('../src/lib/storage');
  await expect(storage.clearAll()).rejects.toThrow('final empty-primary commit failed');
  expect(local['qf.stored.v1'].profiles).toHaveLength(1);
+ expect(local['qf.clear-interrupted']).toBe(true);
  expect(local['qf.vault.backup.v1']).toBeUndefined();expect(local['qf.vault.corrupt-backup.v1']).toBeUndefined();
  expect(session['qf.pending.v2']).toBeUndefined();expect(session['qf.capture-permits']).toBeUndefined();expect(session['qf.receipts']).toBeUndefined();
  expect(typeof local['qf.generation']).toBe('string');
  failEmptyPrimary=false;
  await storage.clearAll();
+ expect(local['qf.clear-interrupted']).toBe(false);
  expect(local['qf.stored.v1'].profiles).toEqual([]);
  stopped=false;vi.resetModules();expect((await (await import('../src/lib/storage')).getStored()).profiles).toEqual([]);
 });

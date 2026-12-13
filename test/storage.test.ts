@@ -3,6 +3,7 @@ import {
   getStored, setStored, upsertProfile, deleteProfile, importProfiles, addBlacklist, isBlacklisted,
   clearAll, emptyStored, isProfile, touchProfile,
 } from '../src/lib/storage';
+import { isImportPayload } from '../src/lib/storage-schema';
 import type { LoginProfile, IdentityProfile, Stored } from '../src/lib/types';
 import { installChromeMock, type Harness } from './helpers/chrome-mock';
 
@@ -49,7 +50,7 @@ describe('storage', () => {
   it('deleteProfile removes by id', async () => {
     await upsertProfile(login('1'));
     await upsertProfile(ident('2'));
-    await deleteProfile('1');
+    await deleteProfile('1', 0);
     const s = await getStored();
     expect(s.profiles.map((p) => p.id)).toEqual(['2']);
   });
@@ -249,4 +250,71 @@ it.each(['edit', 'import'] as const)('invalidates old editors after %s when a le
   expect(Number.isFinite(stored.updatedAt)).toBe(true);
   expect(stored.updatedAt).not.toBe(draft.updatedAt);
   await expect(upsertProfile(draft, { expectedUpdatedAt: draft.updatedAt })).rejects.toThrow('其他页面更新');
+});
+
+describe('storage — editor and import consistency', () => {
+  it('acknowledges a retried create without mutating the stored record', async () => {
+    const draft = { ...ident('new'), fields: { email: 'synthetic@example.test', name: '' } };
+    const create = { create: true, patch: true };
+    await upsertProfile(draft, create);
+    await touchProfile(draft.id);
+    const before = h.store.get('qf.stored.v1');
+    await upsertProfile({ ...draft, updatedAt: 200 }, create);
+    expect(h.store.get('qf.stored.v1')).toBe(before);
+
+    await upsertProfile({ ...draft, fields: { name: 'Other editor' } }, { create: false, patch: true, expectedUpdatedAt: 0 });
+    const edited = h.store.get('qf.stored.v1');
+    await expect(upsertProfile({ ...draft, fields: { email: draft.fields.email } }, create)).rejects.toThrow('已存在');
+    await expect(upsertProfile(login(draft.id), create)).rejects.toThrow('已存在');
+    expect(h.store.get('qf.stored.v1')).toBe(edited);
+  });
+
+  it('rejects deletes with a missing or stale version but allows a delete after only usage changes', async () => {
+    await upsertProfile(ident('target'));
+    await expect(deleteProfile('target')).rejects.toThrow();
+    await upsertProfile({ ...ident('target'), label: 'Edited' }, { create: false, expectedUpdatedAt: 0 });
+    await expect(deleteProfile('target', 0)).rejects.toThrow('其他页面更新');
+    const edited = (await getStored()).profiles[0]!;
+    await touchProfile('target');
+    expect((await deleteProfile('target', edited.updatedAt)).profiles).toEqual([]);
+    await expect(deleteProfile('target', edited.updatedAt)).rejects.toThrow('已删除');
+  });
+
+  it('refuses to select or collapse duplicate stored ids during reads and mutations', async () => {
+    const raw = { version: 1 as const, profiles: [ident('collision'), login('collision')], blacklist: [] };
+    h.store.set('qf.stored.v1', raw);
+    await expect(getStored()).rejects.toThrow('重复');
+    await expect(importProfiles([ident('unrelated')])).rejects.toThrow('重复');
+    await expect(deleteProfile('collision', 0)).rejects.toThrow('重复');
+    await expect(upsertProfile(ident('collision'), { create: true })).rejects.toThrow('重复');
+    expect(h.store.get('qf.stored.v1')).toBe(raw);
+  });
+
+  it('applies only the last valid import row per id before evaluating the content version', async () => {
+    const existing = { ...ident('existing'), updatedAt: 10, lastUsedAt: 20 };
+    await upsertProfile(existing);
+    await importProfiles([{ ...existing, label: 'Superseded' }, existing, { ...existing, label: null }]);
+    expect((await getStored()).profiles).toEqual([existing]);
+  });
+
+  it('rejects unexpected keys on writes and imports, retaining legacy data on reads', async () => {
+    const legacy = { ...ident('legacy-extra'), extra: 'historical' };
+    h.store.set('qf.stored.v1', { version: 1, profiles: [legacy], blacklist: [] });
+    expect((await getStored()).profiles).toEqual([legacy]);
+    const invalid = [
+      { ...ident('hidden'), password: 'synthetic' }, { ...login('cross-kind'), fields: {} },
+      { ...login('extra'), extra: {} }, login('userinfo', 'https://synthetic@example.test'),
+    ];
+    for (const row of invalid) await expect(upsertProfile(row, { create: true })).rejects.toThrow('格式');
+    expect(await importProfiles(invalid)).toMatchObject({ imported: 0, rejected: invalid.length });
+    expect((await getStored()).profiles).toEqual([legacy]);
+  });
+
+  it('validates export envelope keys without requiring old files to have an export timestamp', () => {
+    const payload = { version: 1, profiles: [ident('import')] };
+    expect(isImportPayload(payload)).toBe(true);
+    expect(isImportPayload({ ...payload, exportedAt: 12 })).toBe(true);
+    expect(isImportPayload({ ...payload, exportedAt: -1 })).toBe(false);
+    expect(isImportPayload({ ...payload, unrelated: 'synthetic' })).toBe(false);
+  });
 });

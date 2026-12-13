@@ -53,9 +53,9 @@ it('restores a valid encrypted backup even when the current encrypted or legacy 
  const vault=await import('../src/background/vault');const storage=await import('../src/lib/storage');
  await vault.setupVault('Synthetic-Master-42!');const backup=await vault.exportVault();
  local[KEY]={format:'qf-vault',version:1,cipher:{data:'invalid'}};
- await vault.restoreVault(backup,'Synthetic-Master-42!');expect(await storage.getStored()).toEqual(fixture);
+ await vault.restoreVault(backup,'Synthetic-Master-42!',{protection:await vault.protectVault(backup,'Synthetic-Master-42!'),confirmed:true});expect(await storage.getStored()).toEqual(fixture);
  local[KEY]={version:99,broken:'synthetic-sensitive-original'};
- await vault.restoreVault(backup,'Synthetic-Master-42!');expect(await storage.getStored()).toEqual(fixture);
+ await vault.restoreVault(backup,'Synthetic-Master-42!',{protection:await vault.protectVault(backup,'Synthetic-Master-42!'),confirmed:true});expect(await storage.getStored()).toEqual(fixture);
  expect(JSON.stringify(local)).not.toContain('synthetic-sensitive-original');
 });
 it('does not leave an unlock secret active when expiry-alarm scheduling fails',async()=>{
@@ -90,7 +90,7 @@ it('restore preserves healthy recovery when current primary has valid structure 
  tampered.cipher.data=(tampered.cipher.data[0]==='A'?'B':'A')+tampered.cipher.data.slice(1);
  expect(isVaultEnvelope(tampered)).toBe(true);local[KEY]=tampered;
  const external=await createVault({...fixture,profiles:[]},'Synthetic-External-42!');
- await vault.restoreVault(external.envelope,'Synthetic-External-42!');
+ await vault.restoreVault(external.envelope,'Synthetic-External-42!',{protection:await vault.protectVault(external.envelope,'Synthetic-External-42!'),confirmed:true});
  expect(await vault.exportVault(true)).toEqual(healthy);
  expect(await vault.readVaultData()).toEqual({...fixture,profiles:[]});
  expect(await decryptVault(local['qf.vault.corrupt-backup.v1'],external.key)).toEqual(tampered);
@@ -99,7 +99,7 @@ it('preserves a locked previous primary under a different password as encrypted 
  const vault=await import('../src/background/vault');const {createVault,decryptVault}=await import('../src/lib/vault-crypto');
  await vault.setupVault('Synthetic-Master-42!');const primary=await vault.exportVault(),healthy=await vault.exportVault(true);await vault.lockVault();
  const external=await createVault({...fixture,profiles:[]},'Synthetic-External-42!');
- await vault.restoreVault(external.envelope,'Synthetic-External-42!');
+ await vault.restoreVault(external.envelope,'Synthetic-External-42!',{protection:await vault.protectVault(external.envelope,'Synthetic-External-42!'),confirmed:true});
  expect(await vault.exportVault(true)).toEqual(healthy);
  expect(await decryptVault(local['qf.vault.corrupt-backup.v1'],external.key)).toEqual(primary);
  expect(Object.keys(local).filter(k=>k.includes('backup'))).toHaveLength(2);
@@ -124,7 +124,7 @@ it('keeps authenticated ciphertext with invalid logical schema out of the recove
  await vault.setupVault('Synthetic-Master-42!');const external=await vault.exportVault(),healthy=await vault.exportVault(true);
  const key=await importVaultKey((session['qf.vault.unlock.v1'] as any).material);
  const invalid=await encryptVault({version:99,profiles:[]},key,external.kdf.salt);local[KEY]=invalid;
- await vault.restoreVault(external,'Synthetic-Master-42!');
+ await vault.restoreVault(external,'Synthetic-Master-42!',{protection:await vault.protectVault(external,'Synthetic-Master-42!'),confirmed:true});
  expect(await vault.exportVault(true)).toEqual(healthy);expect(local['qf.vault.corrupt-backup.v1']).toBeDefined();
 });
 
@@ -134,7 +134,7 @@ it.each(['expired','overlong'] as const)('does not promote previous primary usin
  await storage.upsertProfile({...fixture.profiles[0]!,password:'synthetic-current-password'} as any);const previous=await vault.exportVault();
  (session['qf.vault.unlock.v1'] as any).expiresAt=Date.now()+(lease==='expired'?-1:16*60*1000);
  const external=await createVault({...fixture,profiles:[]},'Synthetic-External-42!');
- await vault.restoreVault(external.envelope,'Synthetic-External-42!');
+ await vault.restoreVault(external.envelope,'Synthetic-External-42!',{protection:await vault.protectVault(external.envelope,'Synthetic-External-42!'),confirmed:true});
  expect(await vault.exportVault(true)).toEqual(healthy);
  expect(await decryptVault(local['qf.vault.corrupt-backup.v1'],external.key)).toEqual(previous);
 });
@@ -143,7 +143,7 @@ it('uses the authenticated external backup when the unknown previous primary has
  await vault.setupVault('Synthetic-Master-42!');const previous=await vault.exportVault();await vault.lockVault();
  local['qf.vault.backup.v1']={broken:true};
  const external=await createVault({...fixture,profiles:[]},'Synthetic-External-42!');
- await vault.restoreVault(external.envelope,'Synthetic-External-42!');
+ await vault.restoreVault(external.envelope,'Synthetic-External-42!',{protection:await vault.protectVault(external.envelope,'Synthetic-External-42!'),confirmed:true});
  expect(await vault.exportVault(true)).toEqual(external.envelope);
  expect(await decryptVault(local['qf.vault.corrupt-backup.v1'],external.key)).toEqual(previous);
 });
@@ -169,3 +169,81 @@ it('unlocks existing encrypted legacy identities without dropping their credenti
  expect((await storage.getStored()).profiles[1]).toEqual(legacy);
  expect((local[KEY] as any).format).toBe('qf-vault');
 });
+
+it('rotates only for content edits and keeps the last authenticated version across failed writes', async()=>{
+ const vault=await import('../src/background/vault'),storage=await import('../src/lib/storage');
+ await vault.setupVault('Synthetic8!');
+ const seed=await vault.exportVault();
+ await storage.addBlacklist('https://example.test');
+ expect(await vault.exportVault(true)).toEqual(seed);
+ await storage.touchProfile('synthetic');
+ expect(await vault.exportVault(true)).toEqual(seed);
+ const latest=await vault.exportVault();
+ await storage.deleteProfile('synthetic',fixture.profiles[0]!.updatedAt);
+ expect(await vault.exportVault(true)).toEqual(latest);
+ const before=structuredClone(local);
+ failDataWrite=true;
+ await expect(storage.removeBlacklist('https://example.test')).rejects.toThrow('synthetic write failure');
+ expect(local).toEqual(before);
+ failDataWrite=false;
+ const bad=structuredClone(await vault.exportVault());
+ bad.cipher.data=(bad.cipher.data[0]==='A'?'B':'A')+bad.cipher.data.slice(1);
+ local[KEY]=bad;
+ await expect(vault.writeVaultData(fixture)).rejects.toThrow();
+ expect(await vault.exportVault(true)).toEqual(latest);
+ expect(await vault.exportVault()).toEqual(bad);
+});
+
+it('requires explicit confirmation and rechecks authenticated protection bytes against live raw data',async()=>{
+ const vault=await import('../src/background/vault');
+ const {createVault,decryptVault}=await import('../src/lib/vault-crypto');
+ const incoming=await createVault(fixture,'Synthetic-Import!');
+ local[KEY]={broken:'synthetic-original'};
+ const before=structuredClone({local,session});
+ const protection=await vault.protectVault(incoming.envelope,'Synthetic-Import!');
+ expect(await decryptVault(protection,incoming.key)).toEqual(local[KEY]);
+ await expect(vault.restoreVault(incoming.envelope,'Synthetic-Import!')).rejects.toThrow('重新选择');
+ await expect(vault.restoreVault(incoming.envelope,'Synthetic-Import!',{protection})).rejects.toThrow('确认恢复');
+ await expect(vault.restoreVault(incoming.envelope,'Synthetic-Import!',{confirmed:true})).rejects.toThrow('保护文件');
+ expect({local,session}).toEqual(before);
+ local[KEY]={broken:'synthetic-other'};
+ const changed=structuredClone({local,session});
+ await expect(vault.restoreVault(incoming.envelope,'Synthetic-Import!',{protection,confirmed:true})).rejects.toThrow('不匹配');
+ expect({local,session}).toEqual(changed);
+},15000);
+
+it('retains occupied forensic and unrelated recovery slots through restore, edits and password change',async()=>{
+ const vault=await import('../src/background/vault');
+ const {createVault}=await import('../src/lib/vault-crypto');
+ await vault.setupVault('Synthetic-Old!');
+ const seed=await vault.exportVault();
+ local[vault.VAULT_FORENSIC_KEY]=seed;
+ await vault.lockVault();
+ const incoming=await createVault(fixture,'Synthetic-Import!');
+ const protection=await vault.protectVault(incoming.envelope,'Synthetic-Import!');
+ await vault.restoreVault(incoming.envelope,'Synthetic-Import!',{protection,confirmed:true});
+ await vault.writeVaultData({...fixture,profiles:[]});
+ expect(await vault.exportVault(true)).toEqual(seed);
+ expect(await vault.exportVault(false,true)).toEqual(seed);
+ const warning=await vault.changeVaultPassword('Synthetic-Import!','Synthetic-New!');
+ expect(warning).toContain('恢复副本');expect(warning).toContain('取证副本');
+ expect(await vault.exportVault(true)).toEqual(seed);
+ expect(await vault.exportVault(false,true)).toEqual(seed);
+ expect(await vault.readVaultData()).toEqual({...fixture,profiles:[]});
+},15000);
+
+it('rekeys both accessible historical copies without replacing them with the current primary',async()=>{
+ const vault=await import('../src/background/vault');
+ const {createVault,decryptVault,deriveVaultKey,encryptVault}=await import('../src/lib/vault-crypto');
+ const old=await createVault(fixture,'Synthetic-Old!');
+ local[KEY]=old.envelope;
+ local[vault.VAULT_BACKUP_KEY]=await encryptVault({...fixture,profiles:[]},old.key,old.envelope.kdf.salt);
+ local[vault.VAULT_FORENSIC_KEY]=await encryptVault(old.envelope,old.key,old.envelope.kdf.salt);
+ expect(await vault.changeVaultPassword('Synthetic-Old!','Synthetic-New!')).toContain('旧密码');
+ const key=await deriveVaultKey('Synthetic-New!',(await vault.exportVault()).kdf.salt);
+ const restored=await vault.exportVault(true), forensic=await vault.exportVault(false,true);
+ expect(await decryptVault(restored,key)).toEqual({...fixture,profiles:[]});
+ expect(await decryptVault(forensic,key)).toEqual(old.envelope);
+ await expect(decryptVault(restored,old.key)).rejects.toThrow();
+ await expect(decryptVault(forensic,old.key)).rejects.toThrow();
+},15000);

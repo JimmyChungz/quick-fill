@@ -45,7 +45,7 @@ async function refresh(): Promise<void> {
     try {
       Object.assign(
         result,
-        storageSummary(await chrome.storage.local.get(null), id, version),
+        storageSummary(await chrome.storage.local.get(['qf.stored.v1', 'qf.generation', 'qf.clear-interrupted']), id, version),
       );
       result.localReadable = true;
     } catch {
@@ -53,7 +53,7 @@ async function refresh(): Promise<void> {
     }
     try {
       result.sync = storageSummary(
-        await chrome.storage.sync.get(null),
+        await chrome.storage.sync.get(['qf.stored.v1', 'qf.generation']),
         id,
         version,
       );
@@ -61,12 +61,6 @@ async function refresh(): Promise<void> {
       result.sync = { readable: false };
     }
     try {
-      result.sessionKeys = Object.keys(await chrome.storage.session.get(null));
-    } catch {
-      result.sessionKeys = null;
-    }
-    try {
-      result.legacyLocalStorageKeys = Object.keys(localStorage);
       const raw = localStorage.getItem('qf.stored.v1');
       if (raw)
         result.legacyStore = storageSummary(
@@ -76,13 +70,6 @@ async function refresh(): Promise<void> {
         );
     } catch {
       result.legacyLocalStorageReadable = false;
-    }
-    try {
-      result.indexedDbNames = (await indexedDB.databases()).map(
-        (db) => db.name ?? '(unnamed)',
-      );
-    } catch {
-      result.indexedDbReadable = false;
     }
     output.textContent = JSON.stringify(result, null, 2);
   } catch {

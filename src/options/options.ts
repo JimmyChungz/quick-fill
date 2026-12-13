@@ -1,13 +1,15 @@
 import {initializeVaultControls} from './vault-controls';
-import {GENERATION_KEY} from '../lib/storage-schema';
-import { send, currentGeneration } from '../lib/messaging';
-import { isProfile, MAX_IMPORT } from '../lib/storage-schema';
+import { bindPasswordVisibility } from '../lib/password-visibility';
+import { send, currentGeneration, setGeneration } from '../lib/messaging';
+import { GENERATION_KEY, isImportPayload, isProfile, MAX_IMPORT } from '../lib/storage-schema';
 import { normalizeOrigin } from '../lib/origin';
 import type { Profile, LoginProfile, IdentityProfile, ExportPayload, FieldToken } from '../lib/types';
 import { ALL_TOKENS, TOKEN_LABEL, isIdentityToken } from '../lib/tokens';
 
 const $ = <T extends HTMLElement>(sel: string): T => document.querySelector(sel) as T;
 let stateRevision = 0;
+let latestRead = 0;
+const maskPassword = bindPasswordVisibility($('#edit-login-password'), $('#edit-login-reveal'), '密码');
 let editingLogin: LoginProfile | undefined;
 let editingIdentity: IdentityProfile | undefined;
 let loginGeneration: string;
@@ -24,18 +26,40 @@ async function run(action: () => Promise<void>, button?: HTMLButtonElement): Pro
   try { await action(); } catch (error) { errorMessage(error); }
   finally { if (button) button.disabled = false; }
 }
-async function getData(): Promise<{ profiles: Profile[]; blacklist: string[] }> {
+function setEditorBusy(kind: Profile['kind'], busy: boolean): void {
+  const table = kind === 'login' ? '#logins-tbody' : '#identities-tbody';
+  const controls = document.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
+    `#${kind}-editor :is(input, textarea, button), ${table} button`,
+  );
+  for (const control of controls) control.disabled = busy;
+}
+
+async function runEditor(kind: Profile['kind'], action: () => Promise<void>): Promise<void> {
+  if ($<HTMLButtonElement>(`#edit-${kind}-save`).disabled) return;
+  const revision = stateRevision;
+  setEditorBusy(kind, true);
+  $('#error').hidden = true;
+  try { await action(); }
+  catch (error) { if (revision === stateRevision) errorMessage(error); }
+  finally { if (revision === stateRevision) setEditorBusy(kind, false); }
+}
+
+async function getData(): Promise<{ profiles: Profile[]; blacklist: string[]; generation: string }> {
   const res = await send({ type: 'qf.get_profiles' });
   if (res && typeof res === 'object' && 'profiles' in res && Array.isArray(res.profiles)) {
-    return { profiles: res.profiles, blacklist: 'blacklist' in res && Array.isArray(res.blacklist) ? res.blacklist : [] };
+    return {
+      profiles: res.profiles,
+      generation: 'generation' in res && typeof res.generation === 'string' ? res.generation : currentGeneration(),
+      blacklist: 'blacklist' in res && Array.isArray(res.blacklist) ? res.blacklist : [],
+    };
   }
   throw new Error('无法读取保存的记录，请重试');
 }
-function render(profiles: Profile[]): void {
+function render(profiles: Profile[], generation: string): void {
   const logins = profiles.filter((p): p is LoginProfile => p.kind === 'login').sort((a, b) => (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt));
   const identities = profiles.filter((p): p is IdentityProfile => p.kind === 'identity').sort((a, b) => (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt));
   for (const [selector, rows] of [
-    ['#logins-tbody', logins.map(loginRow)], ['#identities-tbody', identities.map(identRow)],
+    ['#logins-tbody', logins.map(p => loginRow(p, generation))], ['#identities-tbody', identities.map(p => identRow(p, generation))],
   ] as const) {
     const tbody = $(selector);
     tbody.replaceChildren(...rows);
@@ -50,36 +74,41 @@ function render(profiles: Profile[]): void {
     }
   }
 }
-function loginRow(p: LoginProfile): HTMLTableRowElement {
+function loginRow(p: LoginProfile, generation: string): HTMLTableRowElement {
   const tr = document.createElement('tr');
   tr.innerHTML = `<td>${esc(p.url)}</td><td>${esc(p.username)}</td><td><code>•••••••</code></td>
     <td class="actions"><button data-act="edit">编辑</button><button data-act="del">删除</button></td>`;
-  tr.querySelector('[data-act="edit"]')!.addEventListener('click', () => editLogin(p));
-  bindDelete(tr, p, `删除登录 ${p.url} / ${p.username}?`);
+  tr.querySelector('[data-act="edit"]')!.addEventListener('click', () => editLogin(p, generation));
+  bindDelete(tr, p, generation, `删除登录 ${p.url} / ${p.username}?`);
   return tr;
 }
-function identRow(p: IdentityProfile): HTMLTableRowElement {
+function identRow(p: IdentityProfile, generation: string): HTMLTableRowElement {
   const tr = document.createElement('tr');
   tr.innerHTML = `<td>${esc(p.label)}</td><td>${Object.keys(p.fields).length}</td><td class="muted">${esc(Object.keys(p.fields).join(', '))}</td>
     <td class="actions"><button data-act="edit">编辑</button><button data-act="del">删除</button></td>`;
-  tr.querySelector('[data-act="edit"]')!.addEventListener('click', () => editIdentity(p));
-  bindDelete(tr, p, `删除身份 ${p.label}?`);
+  tr.querySelector('[data-act="edit"]')!.addEventListener('click', () => editIdentity(p, generation));
+  bindDelete(tr, p, generation, `删除身份 ${p.label}?`);
   return tr;
 }
-function bindDelete(row: HTMLTableRowElement, profile: Profile, message: string): void {
+function bindDelete(row: HTMLTableRowElement, profile: Profile, generation: string, message: string): void {
+  // A refresh can replace the table while a save is waiting for its reply.
+  if ($<HTMLButtonElement>(`#edit-${profile.kind}-save`).disabled)
+    for (const control of row.querySelectorAll('button')) control.disabled = true;
   const button = row.querySelector<HTMLButtonElement>('[data-act="del"]')!;
-  button.addEventListener('click', () => { void run(async () => {
+  button.addEventListener('click', () => { void runEditor(profile.kind, async () => {
     if (!confirm(message)) return;
-    await send({ type: 'qf.delete_profile', id: profile.id });
+    const revision = stateRevision;
+    await send({ type: 'qf.delete_profile', id: profile.id, generation, expectedUpdatedAt: profile.updatedAt });
+    if (revision !== stateRevision) return;
     if (editingLogin?.id === profile.id) closeLogin();
     if (editingIdentity?.id === profile.id) closeIdentity();
     await refresh();
-  }, button); });
+  }); });
 }
-function editLogin(p: LoginProfile): void {
+function editLogin(p: LoginProfile, generation: string): void {
   closeLogin();
   editingLogin = p;
-  loginGeneration = currentGeneration();
+  loginGeneration = generation;
   $('#login-editor').hidden = false;
   $<HTMLInputElement>('#edit-login-origin').value = p.url;
   $<HTMLInputElement>('#edit-login-username').value = p.username;
@@ -90,15 +119,17 @@ function closeLogin(): void {
   editingLogin = undefined;
   $('#login-editor').hidden = true;
   $<HTMLFormElement>('#login-editor').reset();
-  $<HTMLInputElement>('#edit-login-password').type = 'password';
-  $('#edit-login-reveal').setAttribute('aria-pressed', 'false');
+  maskPassword();
 }
-function editIdentity(p: IdentityProfile): void {
+function editIdentity(p: IdentityProfile, generation: string): void {
   editingIdentity = p;
-  identityGeneration = currentGeneration();
+  identityGeneration = generation;
   $('#identity-editor').hidden = false;
   $<HTMLInputElement>('#edit-identity-label').value = p.label;
-  $<HTMLTextAreaElement>('#edit-identity-fields').value = JSON.stringify(p.fields, null, 2);
+  // Keep legacy credential fields out of the editable JSON. The worker
+  // preserves them when applying the supported identity-token patch.
+  const fields = Object.fromEntries(Object.entries(p.fields).filter(([token]) => isIdentityToken(token as FieldToken)));
+  $<HTMLTextAreaElement>('#edit-identity-fields').value = JSON.stringify(fields, null, 2);
   $<HTMLInputElement>('#edit-identity-label').focus();
 }
 function closeIdentity(): void {
@@ -131,9 +162,10 @@ function renderBlacklist(origins: string[]): void {
 }
 async function refresh(): Promise<void> {
   const revision = stateRevision;
+  const read = ++latestRead;
   const data = await getData();
-  if(revision !== stateRevision) return;
-  render(data.profiles);
+  if (revision !== stateRevision || read !== latestRead) return;
+  render(data.profiles, data.generation);
   renderBlacklist(data.blacklist);
 }
 function downloadJSON(value: unknown, prefix = ''): void {
@@ -170,10 +202,8 @@ async function doImport(file: File): Promise<void> {
     if (error instanceof SyntaxError) throw new Error('JSON 解析失败，请检查文件');
     throw error;
   }
-  if (!parsed || typeof parsed !== 'object' || !('version' in parsed) || parsed.version !== 1 || !('profiles' in parsed) || !Array.isArray(parsed.profiles)) {
-    throw new Error('文件格式不正确 (version !== 1 或缺少 profiles)');
-  }
-  const { profiles } = await getData();
+  if (!isImportPayload(parsed)) throw new Error('文件格式不正确，请检查版本、profiles 和导出字段');
+  const { profiles, generation } = await getData();
   const existing = new Set(profiles.map(profile => profile.id));
   const accepted: Profile[] = [];
   let rejected = 0;
@@ -185,7 +215,7 @@ async function doImport(file: File): Promise<void> {
   const overwritten = [...ids].filter(id => existing.has(id)).length;
   const added = ids.size - overwritten;
   if (!confirm(`导入预览：新增 ${added} 条，覆盖 ${overwritten} 条，跳过 ${rejected} 条无效或超限记录。\n同 id 以文件中最后一条有效记录为准。确认合并?`)) return;
-  const res = await send({ type: 'qf.import', payload: parsed as ExportPayload });
+  const res = await send({ type: 'qf.import', generation, payload: parsed as ExportPayload });
   const counts = res as { imported?: number; rejected?: number };
   $('#notice').textContent = `导入完成：接受 ${counts.imported ?? accepted.length} 条，跳过 ${counts.rejected ?? rejected} 条。`;
   await refresh();
@@ -209,29 +239,27 @@ async function init(): Promise<void> {
   $('#clear').addEventListener('click', () => { void run(doClear, $<HTMLButtonElement>('#clear')); });
   $('#retry').addEventListener('click', () => { void run(refresh, $<HTMLButtonElement>('#retry')); });
   $('#edit-login-cancel').addEventListener('click', closeLogin);
-  $('#edit-login-reveal').addEventListener('click', () => {
-    const field = $<HTMLInputElement>('#edit-login-password');
-    field.type = field.type === 'password' ? 'text' : 'password';
-    $('#edit-login-reveal').setAttribute('aria-pressed', String(field.type === 'text'));
-  });
   $('#login-editor').addEventListener('submit', event => {
     event.preventDefault();
-    void run(async () => {
+    void runEditor('login', async () => {
+      const revision = stateRevision;
       const profile = editingLogin;
       if (!profile) return;
       const url = normalizeOrigin($<HTMLInputElement>('#edit-login-origin').value.trim());
       if (!url) throw new Error('请输入有效的 http(s) 网站地址');
       await send({ type: 'qf.update_profile', create: false, generation: loginGeneration, expectedUpdatedAt: profile.updatedAt,
-        profile: { ...profile, url, username: $<HTMLInputElement>('#edit-login-username').value,
+        profile: { kind: 'login', id: profile.id, url, username: $<HTMLInputElement>('#edit-login-username').value,
           password: $<HTMLInputElement>('#edit-login-password').value, updatedAt: Date.now() } });
+      if (revision !== stateRevision || editingLogin !== profile) return;
       closeLogin();
       await refresh();
-    }, $<HTMLButtonElement>('#edit-login-save'));
+    });
   });
   $('#edit-identity-cancel').addEventListener('click', closeIdentity);
   $('#identity-editor').addEventListener('submit', event => {
     event.preventDefault();
-    void run(async () => {
+    void runEditor('identity', async () => {
+      const revision = stateRevision;
       const profile = editingIdentity;
       if (!profile) return;
       const label = $<HTMLInputElement>('#edit-identity-label').value.trim();
@@ -246,10 +274,11 @@ async function init(): Promise<void> {
       const fields: IdentityProfile['fields'] = {};
       for (const token of ALL_TOKENS.filter(isIdentityToken)) fields[token] = (parsed as IdentityProfile['fields'])[token] ?? '';
       await send({ type: 'qf.update_profile', patch: true, create: false, generation: identityGeneration, expectedUpdatedAt: profile.updatedAt,
-        profile: { ...profile, label, fields, updatedAt: Date.now() } });
+        profile: { kind: 'identity', id: profile.id, label, fields, updatedAt: Date.now() } });
+      if (revision !== stateRevision || editingIdentity !== profile) return;
       closeIdentity();
       await refresh();
-    }, $<HTMLButtonElement>('#edit-identity-save'));
+    });
   });
   $('#token-legend').innerHTML = ALL_TOKENS.filter(isIdentityToken).map(token => `<li><code>${token}</code> — ${TOKEN_LABEL[token]}</li>`).join('');
   await run(refresh);
@@ -257,9 +286,13 @@ async function init(): Promise<void> {
 initializeVaultControls();
 window.addEventListener('qf-vault-changed', () => { void run(refresh); });
 chrome.storage?.onChanged?.addListener((changes,area) => {
-  if(area==='local' && changes[GENERATION_KEY]) {
+  const change = changes[GENERATION_KEY];
+  if (area === 'local' && change && change.newValue !== change.oldValue) {
     stateRevision++;
-    closeLogin(); closeIdentity(); render([]);renderBlacklist([]);
+    setGeneration(typeof change.newValue === 'string' ? change.newValue : '0');
+    setEditorBusy('login', false);
+    setEditorBusy('identity', false);
+    closeLogin(); closeIdentity(); render([], ''); renderBlacklist([]);
     $('#notice').textContent='密码库状态已改变，未保存草稿已清除；请解锁后刷新。';
   }
 });

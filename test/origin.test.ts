@@ -29,7 +29,24 @@ describe('normalizeOrigin', () => {
     expect(normalizeOrigin('   ')).toBe('');
   });
 
-  it('returns raw text for unparseable garbage', () => {
-    expect(normalizeOrigin('not a url at all !!!')).toBe('not a url at all !!!');
+  it.each([
+    'not a url at all !!!', 'javascript:alert(1)', 'javascript:80', 'data:text/plain,test',
+    'ftp://files.example', 'file:///tmp/example', 'mailto:user@example.test',
+    'chrome-extension://abc', 'custom+scheme://example.test', 'blob:https://example.test/id',
+    'https:/example.test', 'http://', 'https://user:secret@example.test', 'alice@example.test',
+    '//example.test', 'example.test:99999', 'https://exa\nmple.test',
+  ])('rejects invalid or non-web inputs without retrying them as a hostname (%s)', raw => {
+    expect(normalizeOrigin(raw)).toBe('');
+  });
+
+  it.each([
+    ['[::1]:8080/login', 'http://[::1]:8080'],
+    ['::1', 'http://[::1]'],
+    ['app.example.test:8443/login', 'https://app.example.test:8443'],
+    ['HTTPS://Localhost:8443/login', 'https://localhost:8443'],
+    ['localhost.example.test:8000', 'https://localhost.example.test:8000'],
+    ['dev.local:4200', 'http://dev.local:4200'],
+  ])('normalizes %s to %s', (raw, expected) => {
+    expect(normalizeOrigin(raw)).toBe(expected);
   });
 });

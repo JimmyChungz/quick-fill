@@ -56,4 +56,6 @@ node qa/login-fixture-server.mjs
 
 0.6.3更新公开文档和源码发布检查，并采用 PolyForm Noncommercial 1.0.0 许可证。
 
+0.6.4 改进保存提示关闭、编辑与删除冲突检查、密码库恢复保护和填充响应速度。
+
 公开源码仓库：[JimmyChungz/quick-fill](https://github.com/JimmyChungz/quick-fill)。

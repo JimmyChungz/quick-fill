@@ -1,6 +1,6 @@
 {
   "name": "quick-fill",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "private": true,
   "type": "module",
   "description": "本地保存的登录与身份信息自动填充 (Chromium MV3)",

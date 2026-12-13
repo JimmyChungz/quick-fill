@@ -1,5 +1,5 @@
-import {readVaultData, writeVaultData} from '../background/vault';
-import type { Stored, Profile, LoginProfile, IdentityProfile } from './types';
+import {readVaultData, writeVaultData, prepareVaultWrite, vaultStatus} from '../background/vault';
+import type { Stored, Profile, LoginProfile } from './types';
 import { normalizeOrigin } from './origin';
 import {PENDING_KEY, GENERATION_KEY, MAX_IMPORT, emptyStored, isProfile, validateStored, validOrigin, sanitizeProfile} from './storage-schema';
 export {KEY, PENDING_KEY, GENERATION_KEY, MAX_IMPORT, emptyStored, isProfile, validateStored} from './storage-schema';
@@ -55,27 +55,15 @@ export function upsertProfile(
     const s = await getStored();
     const next = sanitizeProfile(profile);
     const i = s.profiles.findIndex((p) => p.id === next.id);
-    if (options.create === false && i < 0)
+    const previous = s.profiles[i];
+    if (!previous && (options.create === false || options.expectedUpdatedAt !== undefined))
       throw new Error('记录已删除，请刷新后重试');
-    if (
-      options.expectedUpdatedAt !== undefined &&
-      i >= 0 &&
-      s.profiles[i]!.updatedAt !== options.expectedUpdatedAt
-    )
+    if (previous && (options.create === false || options.expectedUpdatedAt !== undefined) &&
+        previous.updatedAt !== options.expectedUpdatedAt)
       throw new Error('记录已在其他页面更新，请刷新后重试');
-    if (
-      options.patch &&
-      next.kind === 'identity' &&
-      s.profiles[i]?.kind === 'identity'
-    ) {
-      const fields = {
-        ...(s.profiles[i] as IdentityProfile).fields,
-        ...next.fields,
-      };
-      for (const k of Object.keys(fields) as Array<keyof typeof fields>)
-        if (fields[k] === '') delete fields[k];
-      next.fields = fields;
-    }
+    // A create retry is a full draft, never a patch against a newer record.
+    if (!options.create && options.patch && next.kind === 'identity' && previous?.kind === 'identity')
+      next.fields = { ...previous.fields, ...next.fields };
     if (next.kind === 'identity') {
       for (const k of Object.keys(next.fields) as Array<
         keyof typeof next.fields
@@ -84,8 +72,12 @@ export function upsertProfile(
     }
     if (i < 0 && s.profiles.length >= MAX_IMPORT)
       throw new Error('记录数量已达上限');
-    if (i >= 0) {
-      const previous = s.profiles[i]!;
+    if (previous) {
+      if (options.create) {
+        if (sameContent(previous, next)) return s;
+        throw new Error('此 ID 的记录已存在且内容不同，请刷新后重试');
+      }
+      if (next.kind !== previous.kind) throw new Error('记录类型不匹配，请刷新后重试');
       // The worker owns content versions; same-millisecond edits must differ.
       next.updatedAt = nextContentTime(previous.updatedAt, next.updatedAt);
       if (previous.lastUsedAt === undefined) delete next.lastUsedAt;
@@ -98,10 +90,14 @@ export function upsertProfile(
   });
 }
 
-export function deleteProfile(id: string): Promise<Stored> {
+export function deleteProfile(id: string, expectedUpdatedAt?: number): Promise<Stored> {
   return withWriteLock(async () => {
     const s = await getStored();
-    s.profiles = s.profiles.filter((p) => p.id !== id);
+    const index = s.profiles.findIndex(p => p.id === id);
+    if (index < 0) throw new Error('记录已删除，请刷新后重试');
+    if (s.profiles[index]!.updatedAt !== expectedUpdatedAt)
+      throw new Error('记录已在其他页面更新，请刷新后重试');
+    s.profiles.splice(index, 1);
     await setStored(s);
     return s;
   });
@@ -129,13 +125,14 @@ export function clearAll(): Promise<void> {
     // Reject a locked/unreadable encrypted primary before touching its backups.
     // Legacy raw data remains explicitly clearable without implicit migration.
     await readVaultData();
+    const updates = await prepareVaultWrite(emptyStored(), {rotateBackup:false});
     // Revoke stale callers before cleanup. Empty-primary commit is the final
     // await: a crash after it must not leave old recovery/capture secrets.
     // An interrupted earlier clear may retain the old primary and require retry.
-    await chrome.storage.local.set({[GENERATION_KEY]:crypto.randomUUID()});
+    await chrome.storage.local.set({[GENERATION_KEY]:crypto.randomUUID(), 'qf.clear-interrupted': true});
     await chrome.storage.session?.remove(['qf.pending.v2','qf.capture-permits','qf.receipts','qf.inline-unlock.v1']);
     await chrome.storage.local.remove(['qf.vault.backup.v1','qf.vault.corrupt-backup.v1',PENDING_KEY]);
-    await setStored(emptyStored());
+    await chrome.storage.local.set({...updates, 'qf.clear-interrupted': false});
   });
 }
 
@@ -154,7 +151,31 @@ export function touchProfile(id: string): Promise<void> {
     const p = s.profiles.find((p) => p.id === id);
     if (!p) return;
     p.lastUsedAt = Date.now();
-    await setStored(s);
+    await writeVaultData(s, {rotateBackup:false});
+  });
+}
+
+export const USAGE_MARKER = 'qf.usage-update';
+export type Usage = {generation: string; version: number; time: number};
+
+export function recordUsage(batch: Map<string, Usage>): Promise<void> {
+  return withWriteLock(async () => {
+    const generation = await getGeneration();
+    const stored = await getStored();
+    let changed = false;
+    for (const profile of stored.profiles) {
+      const use = batch.get(profile.id);
+      if (!use || use.generation !== generation || use.version !== profile.updatedAt) continue;
+      profile.lastUsedAt = use.time;
+      changed = true;
+    }
+    if (!changed) return;
+    const updates = await prepareVaultWrite(stored, {rotateBackup:false});
+    if (generation !== await getGeneration()) return;
+    const status = await vaultStatus();
+    if (!status.unlocked || (status.expiresAt !== null && Date.now() >= status.expiresAt)) return;
+    // A random marker identifies a metadata-only write without persisting any record ID.
+    await chrome.storage.local.set({...updates, [USAGE_MARKER]:crypto.randomUUID()});
   });
 }
 
@@ -185,7 +206,7 @@ function sameContent(a: Profile, b: Profile): boolean {
 }
 
 /**
- * Merges an export file in, newest id wins. Rows failing `isProfile` are
+ * Merges an export file in, last accepted row per id wins. Rows failing `isProfile` are
  * rejected and reported instead of stored.
  */
 export function importProfiles(
@@ -207,8 +228,11 @@ export function importProfiles(
     }
 
     const s = await getStored();
+    if (!accepted.length) return { stored: s, imported: 0, rejected };
+    // A superseded row must not affect the winning row's version or recency.
+    const incoming = new Map(accepted.map(p => [p.id, p] as const));
     const byId = new Map(s.profiles.map((p) => [p.id, p] as const));
-    for (const p of accepted) {
+    for (const p of incoming.values()) {
       const previous = byId.get(p.id);
       if (previous) {
         p.updatedAt = sameContent(previous, p)

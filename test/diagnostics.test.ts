@@ -256,3 +256,12 @@ describe('read-only self API diagnostics', () => {
     expect(page).toContain('Chrome Web Store');
   });
 });
+
+it('does not enumerate or disclose arbitrary storage keys or database names', async () => {
+  localStorage.setItem('synthetic-personal-key','value');
+  api.storage.local.get.mockResolvedValue({'synthetic-personal-key':1});
+  await mount();
+  expect(text('output')).not.toContain('synthetic-personal-key');
+  expect(api.storage.session.get).not.toHaveBeenCalled();
+  expect(indexedDB.databases).not.toHaveBeenCalled();
+});

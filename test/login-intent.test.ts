@@ -181,3 +181,53 @@ it('does not combine a password-only widget with a neighboring newsletter', asyn
   cap.recordPasswordFocus(document.querySelector('input')!); document.querySelector('button')!.click(); await drain();
   expect(h.sent.some(m => m.type === 'qf.pending_put')).toBe(false);
 });
+
+it('coalesces a JS click with requestSubmit, then permits the same credentials after close', async () => {
+  document.body.innerHTML = '<form><input autocomplete="username" value="synthetic"><input type="password" value="synthetic-password"><button type="button">Continue</button></form>';
+  const form = document.querySelector('form')!;
+  const button = document.querySelector('button')!;
+  form.addEventListener('submit', event => event.preventDefault());
+  button.addEventListener('click', () => form.requestSubmit());
+  for (const n of [1, 2]) {
+    button.click();
+    await drain();
+    expect(h.sent.filter(m => m.type === 'qf.pending_put')).toHaveLength(n);
+    expect(Banner.current()?.isShown()).toBe(true);
+    await Banner.current()!.dismiss();
+    expect(await cap.flushPendingBanner()).toBe('none');
+  }
+});
+
+it('drops a committed put whose acknowledgement was lost, without persisting again', async () => {
+  const { button } = fixture();
+  const original = chrome.runtime.sendMessage;
+  (chrome.runtime as any).sendMessage = (message: any, cb: any) =>
+    (original as any)(message, message.type === 'qf.pending_put' ? () => cb(undefined) : cb);
+  button.click();
+  await drain();
+  expect(h.store.has(PENDING_KEY)).toBe(true);
+  await Banner.current()!.dismiss();
+  expect(h.store.has(PENDING_KEY)).toBe(false);
+  expect(await cap.flushPendingBanner()).toBe('none');
+  const actions = h.sent.filter(m => ['qf.pending_put','qf.pending_drop'].includes(m.type));
+  expect(actions.map(m => m.type)).toEqual(['qf.pending_put','qf.pending_drop']);
+  expect(actions[0].id).toBe(actions[1].id);
+});
+
+it('does not revive a dismissed replay when the original put response arrives late', async () => {
+  const { button } = fixture();
+  const original = chrome.runtime.sendMessage;
+  let release!: () => void;
+  (chrome.runtime as any).sendMessage = (message: any, cb: any) => {
+    if (message.type === 'qf.pending_put') return (original as any)(message, (result: unknown) => { release = () => cb(result); });
+    return (original as any)(message, cb);
+  };
+  button.click();
+  await drain();
+  expect(await cap.flushPendingBanner()).toBe('shown');
+  await Banner.current()!.dismiss();
+  release();
+  await drain();
+  expect(Banner.current()).toBeNull();
+  expect(await cap.flushPendingBanner()).toBe('none');
+});
